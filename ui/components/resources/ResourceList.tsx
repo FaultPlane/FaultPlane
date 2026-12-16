@@ -22,6 +22,40 @@ const RESOURCE_ICONS = {
   event: Activity,
   report: FileText,
 } as const;
+const EMPTY_STATE_CONFIG: Record<
+  ResourceKind,
+  {
+    title: string;
+    description: string;
+    actionLabel: string;
+    secondaryLink?: { label: string; href: string };
+  }
+> = {
+  cluster: {
+    title: "Your GPU workspace starts here",
+    description: "Create your first cluster record to organize runtime nodes and failover setup in this workspace.",
+    actionLabel: "Create your first GPU cluster",
+    secondaryLink: { label: "Open runtime installer", href: "/installer" },
+  },
+  workload: {
+    title: "No workloads registered yet",
+    description: "Add a workload to track active jobs, stream offsets, and checkpoint recovery across your clusters.",
+    actionLabel: "Create your first workload",
+    secondaryLink: { label: "View clusters", href: "/clusters" },
+  },
+  event: {
+    title: "No events recorded yet",
+    description: "Runtime health checks, failover transitions, and recovery events will appear here.",
+    actionLabel: "Record an event",
+    secondaryLink: { label: "Back to dashboard", href: "/dashboard" },
+  },
+  report: {
+    title: "No reports generated yet",
+    description: "Create a report to document incident timelines, recovery metrics, and cluster health.",
+    actionLabel: "Create your first report",
+    secondaryLink: { label: "Back to dashboard", href: "/dashboard" },
+  },
+};
 const LOCAL_RESOURCE_STORAGE_PREFIX = "faultplane:local-resources:";
 
 type Props = {
@@ -200,12 +234,19 @@ export default function ResourceList({ kind, description }: Props) {
           <div className="fp-resource-empty-state">
             <span className="fp-empty-icon blue"><ResourceIcon size={20} /></span>
             <div>
-              <h3>{kind === "cluster" ? "Your GPU workspace starts here" : `No ${resourceLabels.plural.toLowerCase()} yet`}</h3>
-              <p>{kind === "cluster" ? "Create your first cluster record to organize runtime setup in this workspace." : `Create your first ${resourceLabels.singular.toLowerCase()} to add it to this workspace.`}</p>
+              <h3>{EMPTY_STATE_CONFIG[kind].title}</h3>
+              <p>{EMPTY_STATE_CONFIG[kind].description}</p>
             </div>
-            <button type="button" className="fp-primary-button" onClick={() => document.getElementById("resource-name")?.focus()}>
-              {kind === "cluster" ? "Create your first GPU cluster" : `Create your first ${resourceLabels.singular.toLowerCase()}`} <ArrowRight size={15} />
-            </button>
+            <div className="fp-empty-actions">
+              <button type="button" className="fp-primary-button" onClick={() => document.getElementById("resource-name")?.focus()}>
+                {EMPTY_STATE_CONFIG[kind].actionLabel} <ArrowRight size={15} />
+              </button>
+              {EMPTY_STATE_CONFIG[kind].secondaryLink && (
+                <Link className="fp-secondary-button" href={EMPTY_STATE_CONFIG[kind].secondaryLink.href}>
+                  {EMPTY_STATE_CONFIG[kind].secondaryLink.label}
+                </Link>
+              )}
+            </div>
           </div>
         ) : (
           <ul>
