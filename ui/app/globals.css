@@ -3431,3 +3431,29 @@ textarea:disabled {
     text-align:left;
   }
 }
+
+/* ── Branding & Logo Consistency ───────────────────────────────────────── */
+
+.fp-brand-mark,
+.fp-mobile-brand img {
+  object-fit:contain;
+  border-radius:8px;
+  flex-shrink:0;
+}
+
+.fp-mobile-brand {
+  color:var(--fp-text);
+}
+
+.is-collapsed .fp-brand-mark {
+  width:30px;
+  height:30px;
+  flex:0 0 30px;
+}
+
+:root[data-theme="dark"] .fp-brand-mark,
+:root[data-theme="dark"] .fp-mobile-brand img {
+  background:rgba(255,255,255,.06);
+  box-shadow:0 0 0 1px rgba(255,255,255,.08);
+  padding:2px;
+}
