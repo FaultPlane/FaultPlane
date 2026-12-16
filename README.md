@@ -212,6 +212,7 @@ Add the generated value directly to the hosting provider's secret configuration,
 
 | Resource         | Details                                                                                                                                  |
 | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| **Dashboard Guide** | See [docs/dashboard-guide.md](./docs/dashboard-guide.md) for a beginner-friendly walkthrough of dashboard sections and terminology. |
 | **Security**     | See [SECURITY.md](./SECURITY.md) for responsible disclosure and workspace encryption details.                                            |
 | **Contributing** | Review [CONTRIBUTING.md](./CONTRIBUTING.md) and browse open issues to get involved.                                                      |
 | **License**      | The core runtime is licensed under [Apache-2.0](./LICENSE). Commercial Shield™ binaries and enterprise policies are licensed separately. |
