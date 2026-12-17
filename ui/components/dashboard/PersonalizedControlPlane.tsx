@@ -263,6 +263,26 @@ export default function PersonalizedControlPlane({
   const { status, checking, error: statusError } = useRuntimeStatus();
   const [runtimeKey, setRuntimeKey] = useState("");
   const [copyError, setCopyError] = useState("");
+  const [quickStartDismissed, setQuickStartDismissed] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("fp-quickstart-dismissed") === "true") {
+        setQuickStartDismissed(true);
+      }
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+  }, []);
+
+  function dismissQuickStart() {
+    setQuickStartDismissed(true);
+    try {
+      window.localStorage.setItem("fp-quickstart-dismissed", "true");
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+  }
   const [activeConnectStep, setActiveConnectStep] = useState<ConnectStep>(0);
   const [activeSdkTab, setActiveSdkTab] = useState<SdkTab>("Python · OpenAI");
   const [activeFramework, setActiveFramework] = useState<StackFramework>("OpenAI Python");
@@ -433,6 +453,49 @@ export default function PersonalizedControlPlane({
                 : "No local Go daemon detected. Start it to view live runtime data."}
         </span>
       </aside>
+
+      {!status.connected && !quickStartDismissed && (
+        <section className="fp-onboarding-card" aria-label="Developer quick-start guide">
+          <div className="fp-onboarding-head">
+            <div>
+              <span className="fp-bento-eyebrow">FIRST-TIME SETUP · FREE CORE</span>
+              <h2>Connect your first runtime in 3 steps</h2>
+            </div>
+            <button
+              type="button"
+              className="fp-secondary-button"
+              onClick={dismissQuickStart}
+              aria-label="Dismiss quick-start guide"
+            >
+              Dismiss
+            </button>
+          </div>
+          <ol className="fp-onboarding-steps">
+            <li>
+              <Link href="/clusters">
+                <strong>1. Create a cluster</strong>
+                <span>Organize nodes and standby failover targets.</span>
+              </Link>
+            </li>
+            <li>
+              <Link href="/api-keys">
+                <strong>2. Generate a runtime key</strong>
+                <span>Authenticate your local Go daemon or agent.</span>
+              </Link>
+            </li>
+            <li>
+              <Link href="/installer">
+                <strong>3. Connect via installer</strong>
+                <span>Run the daemon locally to stream live telemetry.</span>
+              </Link>
+            </li>
+          </ol>
+          <p className="fp-onboarding-foot">
+            FaultPlane Core includes local failover, ring-buffer checkpoints, and CLI diagnostics.{" "}
+            <Link href="/pro">Explore Shield™ Pro</Link> for multi-node GPU cluster failover and eBPF protection.
+          </p>
+        </section>
+      )}
 
       <section className="fp-command-strip grid grid-cols-1 gap-3 md:grid-cols-2" aria-label="Local runtime commands">
         <div className="fp-command-item p-3.5">
