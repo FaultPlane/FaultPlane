@@ -1,17 +1,17 @@
 <div align="center">
-  <img src="https://githubusercontent.com" alt="FaultPlane Logo" width="84" height="84" />
+  <img src="./docs/icon.png" alt="FaultPlane Logo" width="84" height="84" />
 
   <h1>FaultPlane</h1>
 
-  <p><strong>The Crash Recovery Layer for Long-Running AI Agents</strong></p>
+  <p><strong>Keep AI Agents Running Through Server Failures.</strong></p>
 
-  <p>Preserve <strong>verified execution progress</strong> and resume interrupted AI workloads on a healthy backup when servers or APIs fail — with <strong>zero code rewrites</strong>.</p>
+  <p>Save progress as your AI agent works. When a server or API fails mid-task, FaultPlane resumes on a healthy worker — <strong>without rewriting your code</strong>.</p>
 
   <p>
-    <img src="https://shields.io" alt="License: Apache 2.0" />
-    <img src="https://shields.io" alt="Runtime: Go 1.23+" />
-    <img src="https://shields.io" alt="Integration: 1-Line base_url" />
-    <img src="https://shields.io" alt="Contributors" />
+    <a href="./LICENSE"><img src="https://shields.io" alt="License: Apache 2.0" /></a>
+    <a href="https://go.dev"><img src="https://shields.io" alt="Runtime: Go 1.23+" /></a>
+    <a href="https://faultplane.io"><img src="https://shields.io" alt="Setup: 1-Line base_url" /></a>
+    <a href="https://github.com"><img src="https://shields.io" alt="Contributors" /></a>
   </p>
 
   <p>
@@ -27,11 +27,15 @@
 
 ---
 
-## Why FaultPlane Exists
+## Why FaultPlane?
 
-Autonomous coding and research agents frequently run for **20 to 60 minutes per task**. When an upstream model API drops or a worker crashes mid-stream, the session breaks and the agent loses its progress.
+Autonomous coding and research agents often run for **20 to 60 minutes per task**. When an API drops or a worker crashes mid-response, standard setups lose progress and force the agent to restart from zero.
 
-> **Core Advantage:** FaultPlane acts as a drop-in proxy that preserves **acknowledged stream progress** and switches interrupted tasks to a **healthy standby worker** — without rewriting your agent logic.
+| Approach | What Happens When a Worker or API Fails | Code Changes Required |
+| :--- | :--- | :--- |
+| **Standard LLM Clients** | Session breaks; agent restarts from step one and wastes tokens. | None |
+| **Durable Workflow Engines** | Recovers state, but forces you to rewrite agents around proprietary SDKs. | High (Full SDK rewrite) |
+| **FaultPlane** | **Preserves verified stream progress and resumes on a healthy backup.** | **1-line `base_url` swap** |
 
 ---
 
@@ -42,26 +46,29 @@ Autonomous coding and research agents frequently run for **20 to 60 minutes per 
 Paste this prompt into your coding agent inside your project repository:
 
 ```text
-Install FaultPlane locally (curl -fsSL https://faultplane.io | bash on macOS/Linux or irm https://faultplane.io | iex on Windows), start the local proxy, and configure my OpenAI-compatible client to route through base_url="http://localhost:9090/v1" without changing any agent logic.
+Install FaultPlane locally (curl -fsSL https://faultplane.io | bash on macOS/Linux or irm https://faultplane.io | iex on Windows), start the local proxy, and route my OpenAI-compatible client through base_url="http://localhost:9090/v1" without changing any agent logic.
 ```
 
 ### Option B: Manual Terminal Setup
 
-* **1. Install Runtime:**
-  * **macOS / Linux:** `curl -fsSL https://faultplane.io | bash`
-  * **Windows (PowerShell):** `irm https://faultplane.io | iex`
-* **2. Connect Your Client:** Point **`base_url`** to **`http://localhost:9090/v1`** in OpenAI, Anthropic, LangGraph, or Claude Code.
-* **3. Run Local Failure Simulator:** Execute **`go run ./data-plane/agent_sim`** to verify checkpoint preservation and standby recovery.
+| Step | Action | Command / Configuration |
+| :--- | :--- | :--- |
+| **1. Install** | Install local runtime (`macOS / Linux`) | `curl -fsSL https://faultplane.io \| bash` |
+| **1. Install** | Install local runtime (`Windows PowerShell`) | `irm https://faultplane.io \| iex` |
+| **2. Connect** | Route your existing client through the proxy | `base_url="http://localhost:9090/v1"` |
+| **3. Verify** | Run the local crash & recovery simulator | `go run ./data-plane/agent_sim` |
 
 ---
 
 ## Early Adopters, Issue Reports & Pioneers Wall
 
-We are actively onboarding our **first cohort of open-source builders and production pilot teams**. Every developer or team can participate in three ways:
+We are actively onboarding our **first cohort of open-source developers and production pilot teams** to test FaultPlane on real workloads and build verifiable community benchmarks.
 
-* **1. Verify Locally & Join Pioneers Wall:** Run the local recovery test on your machine and submit your verified test log via Pull Request to **[docs/PIONEERS.md](./docs/PIONEERS.md)** to earn the official **FaultPlane Pioneer** badge.
-* **2. Report & Solve Issues:** Hit a bug, provider edge case, or setup error while testing? Open a ticket on **[GitHub Issues](https://github.com)** or submit a fix PR for direct maintainer review.
-* **3. Start a 14-Day Production Pilot:** Running multi-step coding or research agents in production? Request hands-on failover setup and team policies at **[faultplane.io](https://faultplane.io)** (free self-hosted core; **14-day free trial** for Pro team pilots).
+| How to Participate | What to Do | What You Get |
+| :--- | :--- | :--- |
+| **1. Test & Join Pioneers Wall** | Run FaultPlane on your agent or simulator and open a PR adding your verified test log to **[docs/PIONEERS.md](./docs/PIONEERS.md)**. | Featured on our official **Pioneers Wall** + **FaultPlane Pioneer** badge. |
+| **2. Report & Solve Issues** | Hit an error, provider edge case, or setup issue while testing? Open a ticket in **[GitHub Issues](https://github.com)** or submit a fix PR. | Direct maintainer support and credit in release notes. |
+| **3. Production Team Pilot** | Running multi-step coding or research agents in production? Request a pilot via **[faultplane.io](https://faultplane.io)**. | Free self-hosted core; **14-day free trial** for Pro team pilots. |
 
 ### Built With FaultPlane Badge
 
@@ -75,22 +82,27 @@ Add this badge to your project README after verifying FaultPlane in your workflo
 
 ## Clear Engineering Boundaries
 
-* **What Is Preserved:** **Acknowledged response stream progress** and active session continuity across worker drops.
-* **What Requires Application Idempotency:** External side-effect actions (such as **payments or database writes**) are never blindly replayed; pass standard **`Idempotency-Key`** headers from your application.
-* **Supported vs. Roadmap:** **OpenAI-compatible HTTP/SSE clients**, **LangGraph**, and **vLLM** are **Supported** today; kernel eBPF guards and distributed GPU KV-cache recovery are on the **Roadmap**.
+| Boundary | Guarantee & Behavior |
+| :--- | :--- |
+| **What Is Preserved** | **Acknowledged response stream progress** and active session continuity across worker drops. |
+| **External Side Effects** | Payments and database writes are **never blindly replayed**; pass caller **`Idempotency-Key`** headers. |
+| **Supported Today** | **OpenAI-compatible HTTP/SSE clients**, **LangGraph**, and **vLLM** (`Supported`). |
+| **On the Roadmap** | Kernel eBPF/XDP guards and distributed GPU KV-cache recovery (`Roadmap`). |
 
 ---
 
 ## Contributors
 
-<a href="https://github.com/FaultPlane/FaultPlane/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=FaultPlane/FaultPlane" alt="FaultPlane Contributors" />
+<a href="https://github.com">
+  <img src="https://contrib.rocks" alt="FaultPlane Contributors" />
 </a>
 
 ---
 
 ## Security, Contributing & License
 
-* **Security:** Review **[SECURITY.md](./SECURITY.md)** for responsible disclosure and self-hosted VPC data boundaries.
-* **Contributing:** See **[CONTRIBUTING.md](./CONTRIBUTING.md)** and open issues to contribute.
-* **License:** Core runtime is licensed under **[Apache-2.0](./LICENSE)**.
+| Resource | Details |
+| :--- | :--- |
+| **Security** | Review **[SECURITY.md](./SECURITY.md)** for responsible disclosure and self-hosted VPC data boundaries. |
+| **Contributing** | See **[CONTRIBUTING.md](./CONTRIBUTING.md)** and **[open issues](https://github.com)** to contribute. |
+| **License** | Core runtime is licensed under **[Apache-2.0](./LICENSE)**. |
