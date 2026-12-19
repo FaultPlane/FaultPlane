@@ -3431,3 +3431,117 @@ textarea:disabled {
     text-align:left;
   }
 }
+
+/* ── Docker Compose Sandbox Simulation Playground ──────────────────────── */
+
+.fp-sandbox-card {
+  margin-bottom:18px;
+  padding:18px;
+  border:1px solid var(--fp-border);
+  border-radius:12px;
+  background:var(--fp-panel);
+  box-shadow:var(--fp-shadow);
+}
+
+.fp-sandbox-head {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:14px;
+  margin-bottom:14px;
+}
+
+.fp-sandbox-head h2 {
+  margin:4px 0;
+  font-size:16px;
+  color:var(--fp-text);
+}
+
+.fp-sandbox-head p {
+  margin:0;
+  font-size:12px;
+  color:var(--fp-muted);
+  line-height:1.5;
+}
+
+.fp-sandbox-grid {
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:10px;
+  margin-bottom:12px;
+}
+
+.fp-sandbox-node {
+  display:flex;
+  flex-direction:column;
+  gap:5px;
+  padding:12px;
+  border:1px solid var(--fp-border);
+  border-radius:9px;
+  background:var(--fp-bg);
+}
+
+.fp-sandbox-node.is-active-target {
+  border-color:#0dbb72;
+}
+
+.fp-sandbox-node.is-terminated {
+  border-color:#ef4444;
+  opacity:.82;
+}
+
+.fp-sandbox-node-top {
+  display:flex;
+  align-items:center;
+  gap:7px;
+  font-size:12px;
+  color:var(--fp-text);
+}
+
+.fp-sandbox-node-top .fp-status-label {
+  margin-left:auto;
+}
+
+.fp-sandbox-node small {
+  font-size:11px;
+  color:var(--fp-muted);
+}
+
+.fp-sandbox-latency {
+  color:var(--fp-blue);
+}
+
+.fp-sandbox-commands {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:10px;
+}
+
+.fp-sandbox-commands > div {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:8px 10px;
+  border:1px solid var(--fp-border);
+  border-radius:8px;
+  background:var(--fp-bg);
+}
+
+.fp-sandbox-commands code {
+  font-size:11px;
+  color:var(--fp-text);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+
+@media (max-width:860px) {
+  .fp-sandbox-head {
+    flex-direction:column;
+  }
+  .fp-sandbox-grid,
+  .fp-sandbox-commands {
+    grid-template-columns:1fr;
+  }
+}
