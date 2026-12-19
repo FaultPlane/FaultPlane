@@ -11,7 +11,7 @@
     <a href="./LICENSE"><img src="https://shields.io" alt="License: Apache 2.0" /></a>
     <a href="https://go.dev"><img src="https://shields.io" alt="Runtime: Go 1.23+" /></a>
     <a href="https://faultplane.io"><img src="https://shields.io" alt="Setup: 1-Line base_url" /></a>
-    <a href="https://github.com"><img src="https://shields.io" alt="Contributors" /></a>
+    <a href="https://github.com/FaultPlane/FaultPlane/graphs/contributors"><img src="https://shields.io" alt="Contributors" /></a>
   </p>
 
   <p>
@@ -46,7 +46,7 @@ Autonomous coding and research agents often run for **20 to 60 minutes per task*
 Paste this prompt into your coding agent inside your project repository:
 
 ```text
-Install FaultPlane locally (curl -fsSL https://faultplane.io | bash on macOS/Linux or irm https://faultplane.io | iex on Windows), start the local proxy, and route my OpenAI-compatible client through base_url="http://localhost:9090/v1" without changing any agent logic.
+Install FaultPlane locally (curl -fsSL https://faultplane.io | bash on macOS/Linux or irm https://faultplane.io | iex on Windows), start the local proxy, and configure my OpenAI-compatible client to route through base_url="http://localhost:9090/v1" without changing any agent logic.
 ```
 
 ### Option B: Manual Terminal Setup
@@ -93,8 +93,8 @@ Add this badge to your project README after verifying FaultPlane in your workflo
 
 ## Contributors
 
-<a href="https://github.com">
-  <img src="https://contrib.rocks" alt="FaultPlane Contributors" />
+<a href="https://github.com/FaultPlane/FaultPlane/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=FaultPlane/FaultPlane" alt="FaultPlane Contributors" />
 </a>
 
 ---
