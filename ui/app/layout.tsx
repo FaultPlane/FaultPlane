@@ -15,8 +15,11 @@ export const metadata: Metadata = {
     description: "Runtime resilience for long-running AI workloads. Detect infrastructure signals, evaluate policies and verify recovery.",
   },
   icons: {
-    icon: "/icon.png",
-    shortcut: "/icon.png",
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/icon.png", type: "image/png" },
+    ],
+    shortcut: "/favicon.ico",
     apple: "/icon.png",
   },
 };
