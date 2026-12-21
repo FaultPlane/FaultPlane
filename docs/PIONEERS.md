@@ -1,49 +1,57 @@
 # FaultPlane Pioneers & Top Contributors
 
-Meet the builders, open-source contributors, and early engineering teams testing **FaultPlane** across real-world AI agent workloads and helping shape zero-code crash recovery.
+Meet the builders and open-source engineers testing **FaultPlane** on real AI agent workloads. Every entry below is backed by a verified test log or merged Pull Request.
+
+<p>
+  <a href="https://github.com"><img src="https://shields.io" alt="Live Contributors" /></a>
+  <a href="https://github.com"><img src="https://shields.io" alt="Merged PRs" /></a>
+  <a href="https://github.com"><img src="https://shields.io" alt="GitHub Stars" /></a>
+</p>
 
 > **Website Spotlight:** The **Top 5 verified pioneers and demo contributors** are featured directly on **[faultplane.io](https://faultplane.io)** with links to their GitHub and LinkedIn profiles.
 
 ---
 
-## Verified Pioneers Wall
+## Live GitHub Contributors (Auto-Updated from Merged PRs)
 
-| Pioneer | GitHub | LinkedIn | Tested Environment & Contribution | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Devesh Chauhan** | [@devloperdevesh](https://github.com/devloperdevesh) | [LinkedIn](https://linkedin.com) | Linux / Windows · Core Go Runtime & Socket Failover (`agent_sim`) | Maintainer |
-| **Mayank (YoddhaX)** | [@YoddhaX](https://github.com/YoddhaX) | — | Python / CLI · Developer Onboarding & Quickstart Verification | Pioneer |
-| **Your Name Here** | [Join via Issue #443](https://github.com) | Your LinkedIn | OpenAI / LangGraph / Ollama / Claude Code Failover Test | Open Slot |
+<a href="https://github.com">
+  <img src="https://contrib.rocks" alt="FaultPlane Contributors" />
+</a>
 
 ---
 
-## How to Get Featured (2 Minutes — No PR Required)
+## Verified Pioneers Wall (Proof-Backed Only)
 
-You do **not** need to write a complex Pull Request to get listed here:
+*Note: To keep this wall 100% authentic, entries are added only after a verified test log or merged PR.*
+
+| Pioneer | GitHub | LinkedIn | Tested Environment & Stack | Verification Proof |
+| :--- | :--- | :--- | :--- | :--- |
+| **Devesh Chauhan** | [@devloperdevesh](https://github.com/devloperdevesh) | [LinkedIn](https://linkedin.com) | Linux / Windows · Core Go Runtime & Socket Failover | Maintainer |
+| **Open Slot** | [Join via Issue #443](https://github.com) | Your LinkedIn | OpenAI / LangGraph / Ollama / Claude Code | [Submit Proof](https://github.com) |
+
+---
+
+## How to Get Listed (2 Minutes — Zero Friction)
 
 1. **Run FaultPlane locally:**
    * Start the runtime: `go run ./cmd/daemon`
-   * Run the recovery test: `go run ./data-plane/agent_sim` *(or route any OpenAI, LangGraph, or Ollama client through `http://localhost:9090/v1`)*
-2. **Submit your proof (Choose either option):**
-   * **Option A (Fastest — 30 Seconds):** Comment your **terminal output/screenshot, OS, and LinkedIn URL** directly on **[Issue #443](https://github.com)** and we will add you here.
-   * **Option B (Pull Request):** Fork the repo and add a row to the table above using the template below.
-
-### Copy-Paste Row Template
+   * Run the recovery simulator: `go run ./data-plane/agent_sim` *(or connect any OpenAI, LangGraph, or Ollama client to `http://localhost:9090/v1`)*
+2. **Share your proof (Choose whichever is easiest for you):**
+   * **No-PR Option:** Paste your **terminal output/screenshot, OS, and LinkedIn link** in **[Issue #443](https://github.com)** and a maintainer will add your verified row.
+   * **PR Option:** Fork the repo and add your row using the template below (include your terminal output in the PR description).
 
 ```markdown
 
-| **Your Name** | [@your-github](https://github.com) | [LinkedIn](https://linkedin.com) | OS & Stack Tested (e.g., Ubuntu 24.04 · LangGraph) | Pioneer |
+| **Your Name** | [@your-github](https://github.com) | [LinkedIn](https://linkedin.com) | OS & Stack (e.g., Ubuntu 24.04 · LangGraph) | [Issue #443](https://github.com) |
 ```
 
 ---
 
-## Pioneer Profile Badge
+## Stay Connected & Pioneer Badge
 
-Once your test run is listed above, add the official **FaultPlane Pioneer** badge to your GitHub profile or project README:
+* **Follow updates:** [FaultPlane on LinkedIn](https://linkedin.com) · [Star on GitHub](https://github.com)
+* **Add the Pioneer Badge to your profile/README once verified:**
 
 ```markdown
 [![FaultPlane Pioneer](https://shields.io)](https://faultplane.io)
 ```
-
----
-
-**Build. Test. Share Proof. Get Featured.**
