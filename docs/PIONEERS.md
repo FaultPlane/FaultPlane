@@ -1,27 +1,49 @@
+# FaultPlane Pioneers & Top Contributors
 
-# FaultPlane Pioneers & Verified Testers
+Meet the builders, open-source contributors, and early engineering teams testing **FaultPlane** across real-world AI agent workloads and helping shape zero-code crash recovery.
 
-Meet the developers and early contributors testing FaultPlane on real-world AI workloads and helping build zero-code crash recovery.
-
-| Pioneer | GitHub | Contribution / Tested Setup | Latency |
-| :--- | :--- | :--- | :--- |
-| **Devesh Chauhan** | [@devloperdevesh](https://github.com/devloperdevesh) | Core Go Runtime & Socket Recovery | `9.4ms`* |
-| **YoddhaX** | [@YoddhaX](https://github.com/YoddhaX) | Developer Onboarding & Documentation | Verified* |
-| **Your Name Here** | [Submit a PR](https://github.com) | Ollama / LangGraph / OpenAI Integration Testing | — |
-
-## Become a FaultPlane Pioneer
-
-Want to get featured in the FaultPlane contributors list?
-
-1. Test FaultPlane with your AI workloads.
-2. Run integration tests using Ollama, LangGraph, OpenAI, or other supported tools.
-3. Record your test results and performance metrics.
-4. Submit a Pull Request with your test logs.
-
-**Build. Test. Contribute. Get Recognized.**
-
-Your contribution could be featured here.
+> **Website Spotlight:** The **Top 5 verified pioneers and demo contributors** are featured directly on **[faultplane.io](https://faultplane.io)** with links to their GitHub and LinkedIn profiles.
 
 ---
 
-*Performance figures and verification labels must be backed by reproducible test logs.*
+## Verified Pioneers Wall
+
+| Pioneer | GitHub | LinkedIn | Tested Environment & Contribution | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Devesh Chauhan** | [@devloperdevesh](https://github.com/devloperdevesh) | [LinkedIn](https://linkedin.com) | Linux / Windows · Core Go Runtime & Socket Failover (`agent_sim`) | Maintainer |
+| **Mayank (YoddhaX)** | [@YoddhaX](https://github.com/YoddhaX) | — | Python / CLI · Developer Onboarding & Quickstart Verification | Pioneer |
+| **Your Name Here** | [Join via Issue #443](https://github.com) | Your LinkedIn | OpenAI / LangGraph / Ollama / Claude Code Failover Test | Open Slot |
+
+---
+
+## How to Get Featured (2 Minutes — No PR Required)
+
+You do **not** need to write a complex Pull Request to get listed here:
+
+1. **Run FaultPlane locally:**
+   * Start the runtime: `go run ./cmd/daemon`
+   * Run the recovery test: `go run ./data-plane/agent_sim` *(or route any OpenAI, LangGraph, or Ollama client through `http://localhost:9090/v1`)*
+2. **Submit your proof (Choose either option):**
+   * **Option A (Fastest — 30 Seconds):** Comment your **terminal output/screenshot, OS, and LinkedIn URL** directly on **[Issue #443](https://github.com)** and we will add you here.
+   * **Option B (Pull Request):** Fork the repo and add a row to the table above using the template below.
+
+### Copy-Paste Row Template
+
+```markdown
+
+| **Your Name** | [@your-github](https://github.com) | [LinkedIn](https://linkedin.com) | OS & Stack Tested (e.g., Ubuntu 24.04 · LangGraph) | Pioneer |
+```
+
+---
+
+## Pioneer Profile Badge
+
+Once your test run is listed above, add the official **FaultPlane Pioneer** badge to your GitHub profile or project README:
+
+```markdown
+[![FaultPlane Pioneer](https://shields.io)](https://faultplane.io)
+```
+
+---
+
+**Build. Test. Share Proof. Get Featured.**
