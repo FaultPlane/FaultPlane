@@ -3,6 +3,7 @@ import TransportMetrics from "@/components/telemetry/TransportMetrics";
 import ProxyStream from "@/components/telemetry/ProxyStream";
 import InterceptorLogs from "@/components/telemetry/InterceptorLogs";
 import ComplianceTelemetryPanel from "@/components/telemetry/ComplianceTelemetryPanel";
+import MemoryGridTelemetryHud from "@/components/telemetry/MemoryGridTelemetryHud";
 
 export default function TelemetryPage() {
   return (
@@ -15,6 +16,8 @@ export default function TelemetryPage() {
         <ComplianceTelemetryPanel />
 
         <TransportMetrics />
+
+        <MemoryGridTelemetryHud />
 
         <div className="grid gap-6 xl:grid-cols-2">
           <ProxyStream />
