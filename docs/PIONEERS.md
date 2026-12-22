@@ -55,3 +55,14 @@ Meet the builders and open-source engineers testing **FaultPlane** on real AI ag
 ```markdown
 [![FaultPlane Pioneer](https://shields.io)](https://faultplane.io)
 ```
+
+## Windows Quickstart Demo
+
+A recorded demonstration of the FaultPlane daemon and AgentMesh recovery simulator running on Windows.
+
+- **Demo Video:** [windows-quickstart.mp4](media/windows-quickstart.mp4)
+- **Environment:** Windows 11 Home Single Language (23H2, Build 22631.6199)
+- **Go:** 1.27.5 (windows/amd64)
+- **Python:** 3.13.3
+- **Verification:** Daemon started successfully and the simulator completed its recovery workflow.
+
