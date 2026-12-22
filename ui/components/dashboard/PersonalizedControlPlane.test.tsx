@@ -344,4 +344,14 @@ describe("personalized Control Plane dashboard", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Clipboard denied");
     expect(container.textContent).not.toContain("Copied");
   });
+
+  it("shows the quick-start onboarding card when offline and hides it on dismiss", async () => {
+    window.localStorage.removeItem("fp-quickstart-dismissed");
+    await renderControlPlane();
+
+    expect(container.textContent).toContain("Connect your first runtime in 3 steps");
+    clickButton("Dismiss");
+    expect(container.textContent).not.toContain("Connect your first runtime in 3 steps");
+    expect(window.localStorage.getItem("fp-quickstart-dismissed")).toBe("true");
+  });
 });
