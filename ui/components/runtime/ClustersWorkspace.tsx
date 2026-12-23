@@ -6,6 +6,7 @@ import LocalDaemonStatus from "@/components/dashboard/LocalDaemonStatus";
 import RoutePage from "@/components/layout/RoutePage";
 import ShieldProUpgradeModal from "@/components/billing/ShieldProUpgradeModal";
 import ManualFaultTestButton from "@/components/runtime/ManualFaultTestButton";
+import IngressRoutingShuntCanvas from "@/components/topology/IngressRoutingShuntCanvas";
 import { useRuntimeStatus } from "@/lib/useRuntimeStatus";
 
 export default function ClustersWorkspace() {
@@ -78,6 +79,7 @@ export default function ClustersWorkspace() {
           <ManualFaultTestButton />
         </div>
       </section>
+      <IngressRoutingShuntCanvas />
       {upgradeOpen && (
         <ShieldProUpgradeModal
           feature="Standby GPU Node"
