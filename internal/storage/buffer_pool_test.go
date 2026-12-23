@@ -2,6 +2,7 @@ package storage
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
@@ -120,4 +121,99 @@ func TestBufferPoolConcurrentMultiTenant(t *testing.T) {
 	if !snap.CacheAlignmentCongruent {
 		t.Errorf("cache alignment must remain congruent under concurrency")
 	}
+}
+
+func TestFencedSlotIsReclaimable(t *testing.T) {
+	pool := NewBufferPool(2)
+
+	slot, err := pool.AcquireSlot("org-defense-02", 2)
+	if err != nil {
+		t.Fatalf("failed to acquire slot: %v", err)
+	}
+
+	if !pool.FenceSlot(slot.SlotID) {
+		t.Fatalf("expected an active slot to be fenceable")
+	}
+
+	if !pool.ReleaseSlot(slot.SlotID) {
+		t.Fatalf("a fenced slot must be reclaimable, otherwise the pool shrinks permanently")
+	}
+
+	if got := atomic.LoadUint32(&slot.Flags); got != SlotStatusFree {
+		t.Errorf("expected released slot to be free, got %d", got)
+	}
+}
+
+func TestFenceReleaseCyclesDoNotExhaustPool(t *testing.T) {
+	pool := NewBufferPool(4)
+
+	for i := 0; i < 64; i++ {
+		slot, err := pool.AcquireSlot("org-finance-01", 1)
+		if err != nil {
+			t.Fatalf("pool exhausted after %d fence/release cycles: %v", i, err)
+		}
+		pool.FenceSlot(slot.SlotID)
+		if !pool.ReleaseSlot(slot.SlotID) {
+			t.Fatalf("cycle %d: fenced slot %d could not be released", i, slot.SlotID)
+		}
+	}
+}
+
+func TestFenceSlotRejectsFreeSlot(t *testing.T) {
+	pool := NewBufferPool(2)
+
+	if pool.FenceSlot(0) {
+		t.Errorf("a slot that was never acquired must not be fenceable")
+	}
+	if got := atomic.LoadUint32(&pool.slots[0].Flags); got != SlotStatusFree {
+		t.Errorf("expected slot to remain free, got %d", got)
+	}
+}
+
+func TestReleaseSlotClearsTenantIdentity(t *testing.T) {
+	pool := NewBufferPool(1)
+
+	slot, err := pool.AcquireSlot("org-health-gamma-03", 3)
+	if err != nil {
+		t.Fatalf("failed to acquire slot: %v", err)
+	}
+	if !pool.ReleaseSlot(slot.SlotID) {
+		t.Fatalf("failed to release slot")
+	}
+
+	snap := pool.Snapshot()
+	if snap.Slots[0].TenantID != "000000000000" {
+		t.Errorf("released slot must not expose the previous tenant hash, got %q", snap.Slots[0].TenantID)
+	}
+	if snap.Slots[0].DomainKey != 0 {
+		t.Errorf("released slot must not expose the previous domain key, got %d", snap.Slots[0].DomainKey)
+	}
+}
+
+// Snapshot backs the /api/memory/matrix/stream SSE endpoint, which polls while
+// slots are being acquired and released. Run with -race.
+func TestSnapshotIsRaceFreeUnderConcurrentAcquire(t *testing.T) {
+	pool := NewBufferPool(1) // single slot forces reuse of the same memory
+	var wg sync.WaitGroup
+	const iterations = 5000
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			_ = pool.Snapshot()
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			if slot, err := pool.AcquireSlot("tenant-rotating", uint8(i%255)); err == nil {
+				pool.ReleaseSlot(slot.SlotID)
+			}
+		}
+	}()
+
+	wg.Wait()
 }

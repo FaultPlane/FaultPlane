@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -49,6 +50,12 @@ type BufferPool struct {
 	slotCount int
 	head      uint64
 	active    int64
+
+	// meta guards the slot fields that cannot be accessed atomically
+	// (TenantID and DomainKey). Flags, ActiveTokens and AccessCount stay
+	// lock-free; only identity publication and teardown take this lock, so
+	// the GetSlot hot path remains allocation- and lock-free.
+	meta sync.RWMutex
 }
 
 // NewBufferPool allocates and initializes a cache-line aligned buffer pool.
@@ -83,8 +90,11 @@ func (p *BufferPool) AcquireSlot(tenantID string, domainKey uint8) (*CacheLineSl
 		slot := &p.slots[idx]
 
 		if atomic.CompareAndSwapUint32(&slot.Flags, SlotStatusFree, SlotStatusActive) {
+			p.meta.Lock()
 			slot.TenantID = h
 			slot.DomainKey = domainKey
+			p.meta.Unlock()
+
 			atomic.StoreUint32(&slot.ActiveTokens, 0)
 			atomic.AddUint64(&slot.AccessCount, 1)
 			atomic.AddInt64(&p.active, 1)
@@ -96,31 +106,43 @@ func (p *BufferPool) AcquireSlot(tenantID string, domainKey uint8) (*CacheLineSl
 }
 
 // ReleaseSlot returns a slot back to the free state.
+//
+// Both active and fenced slots are reclaimable: a fenced slot that could not
+// be released would permanently shrink the pool.
 func (p *BufferPool) ReleaseSlot(slotID uint32) bool {
 	if int(slotID) >= p.slotCount {
 		return false
 	}
 
 	slot := &p.slots[slotID]
-	if atomic.CompareAndSwapUint32(&slot.Flags, SlotStatusActive, SlotStatusFree) {
-		slot.DomainKey = 0
-		atomic.StoreUint32(&slot.ActiveTokens, 0)
-		atomic.AddInt64(&p.active, -1)
-		return true
+	released := atomic.CompareAndSwapUint32(&slot.Flags, SlotStatusActive, SlotStatusFree) ||
+		atomic.CompareAndSwapUint32(&slot.Flags, SlotStatusFenced, SlotStatusFree)
+	if !released {
+		return false
 	}
 
-	return false
+	// Clear the tenant identity so a freed slot cannot expose the previous
+	// tenant's workspace hash through telemetry.
+	p.meta.Lock()
+	slot.TenantID = [32]byte{}
+	slot.DomainKey = 0
+	p.meta.Unlock()
+
+	atomic.StoreUint32(&slot.ActiveTokens, 0)
+	atomic.AddInt64(&p.active, -1)
+	return true
 }
 
-// FenceSlot locks a slot under an Intel MPK cryptographic silicon fence.
+// FenceSlot locks an active slot under an Intel MPK cryptographic silicon
+// fence. Only an active slot can be fenced; fencing a free slot would remove
+// it from circulation without it ever having been acquired.
 func (p *BufferPool) FenceSlot(slotID uint32) bool {
 	if int(slotID) >= p.slotCount {
 		return false
 	}
 
 	slot := &p.slots[slotID]
-	atomic.StoreUint32(&slot.Flags, SlotStatusFenced)
-	return true
+	return atomic.CompareAndSwapUint32(&slot.Flags, SlotStatusActive, SlotStatusFenced)
 }
 
 // GetSlot retrieves a direct pointer to a slot by ID.
@@ -206,6 +228,12 @@ func (p *BufferPool) Snapshot() BufferPoolSnapshot {
 	if len(p.slots) > 0 {
 		baseAddr = uintptr(unsafe.Pointer(&p.slots[0]))
 	}
+
+	// TenantID and DomainKey are plain fields mutated by AcquireSlot and
+	// ReleaseSlot, so they must be read under the metadata lock. Without it
+	// the SSE telemetry stream races against slot acquisition.
+	p.meta.RLock()
+	defer p.meta.RUnlock()
 
 	for i := 0; i < p.slotCount; i++ {
 		slot := &p.slots[i]
