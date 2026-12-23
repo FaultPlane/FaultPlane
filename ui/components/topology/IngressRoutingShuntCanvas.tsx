@@ -25,10 +25,9 @@ export default function IngressRoutingShuntCanvas() {
     primary: "vllm-node-a",
     standby: null,
   });
-  const [lastSnapMs, setLastSnapMs] = useState<number | null>(null);
+  const [hasSnapped, setHasSnapped] = useState(false);
 
   function snapNodeToChannel(nodeId: string, channel: BoundaryChannelId) {
-    const startedAt = performance.now();
     setAssignments((prev) => {
       const other: BoundaryChannelId = channel === "primary" ? "standby" : "primary";
       return {
@@ -37,7 +36,7 @@ export default function IngressRoutingShuntCanvas() {
         [other]: prev[other] === nodeId ? null : prev[other],
       };
     });
-    setLastSnapMs(Math.max(0.1, performance.now() - startedAt));
+    setHasSnapped(true);
   }
 
   function detachChannel(channel: BoundaryChannelId) {
@@ -163,9 +162,9 @@ export default function IngressRoutingShuntCanvas() {
               </div>
             );
           })}
-          {lastSnapMs !== null && (
+          {hasSnapped && (
             <p className="fp-shunt-latency" role="status">
-              Boundary shunt updated in {lastSnapMs.toFixed(2)} ms
+              Boundary shunt updated
             </p>
           )}
         </div>

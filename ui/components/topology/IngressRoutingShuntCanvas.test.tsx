@@ -36,7 +36,7 @@ describe("IngressRoutingShuntCanvas", () => {
     });
 
     expect(standbyZone?.textContent).toContain("Emergent Cluster West");
-    expect(container.textContent).toContain("Boundary shunt updated in");
+    expect(container.textContent).toContain("Boundary shunt updated");
 
     const detachBtn = standbyZone?.querySelector("button");
     act(() => {
