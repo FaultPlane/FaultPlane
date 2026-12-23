@@ -266,13 +266,18 @@ export default function PersonalizedControlPlane({
   const [quickStartDismissed, setQuickStartDismissed] = useState(false);
 
   useEffect(() => {
+    let dismissed = false;
     try {
-      if (window.localStorage.getItem("fp-quickstart-dismissed") === "true") {
-        setQuickStartDismissed(true);
-      }
+      dismissed = window.localStorage.getItem("fp-quickstart-dismissed") === "true";
     } catch {
       // Ignore storage access errors in restricted environments.
     }
+    if (!dismissed) return;
+
+    // Apply after the commit so the mount does not cascade into a second
+    // synchronous render.
+    const timer = window.setTimeout(() => setQuickStartDismissed(true), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   function dismissQuickStart() {
@@ -340,6 +345,8 @@ export default function PersonalizedControlPlane({
   }, [initialUser.id]);
 
   useEffect(() => {
+    let restoredName = "";
+    let failure = "";
     try {
       const saved = window.localStorage.getItem(workspaceStorageKey(initialUser.id));
       if (saved !== null) {
@@ -359,11 +366,18 @@ export default function PersonalizedControlPlane({
           && "name" in workspace
           && typeof workspace.name === "string",
         );
-        if (active && typeof active.name === "string") setWorkspaceName(active.name);
+        if (active && typeof active.name === "string") restoredName = active.name;
       }
     } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : "Could not load the active workspace.");
+      failure = error instanceof Error ? error.message : "Could not load the active workspace.";
     }
+
+    // Apply the restored workspace after the commit so the mount does not
+    // cascade into a second synchronous render.
+    const restoreTimer = window.setTimeout(() => {
+      if (restoredName) setWorkspaceName(restoredName);
+      if (failure) setWorkspaceError(failure);
+    }, 0);
 
     const onWorkspaceChange = (event: Event) => {
       const { userId, workspace } = (event as CustomEvent<WorkspaceChange>).detail;
@@ -373,7 +387,10 @@ export default function PersonalizedControlPlane({
       }
     };
     window.addEventListener(workspaceChangeEvent, onWorkspaceChange);
-    return () => window.removeEventListener(workspaceChangeEvent, onWorkspaceChange);
+    return () => {
+      window.clearTimeout(restoreTimer);
+      window.removeEventListener(workspaceChangeEvent, onWorkspaceChange);
+    };
   }, [initialUser.id]);
 
   async function runFailoverSimulation() {
