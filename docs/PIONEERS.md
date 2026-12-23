@@ -27,6 +27,7 @@ Meet the builders and open-source engineers testing **FaultPlane** on real AI ag
 | Pioneer | GitHub | LinkedIn | Tested Environment & Stack | Verification Proof |
 | :--- | :--- | :--- | :--- | :--- |
 | **Devesh Chauhan** | [@devloperdevesh](https://github.com/devloperdevesh) | [LinkedIn](https://linkedin.com) | Linux / Windows · Core Go Runtime & Socket Failover | Maintainer |
+| **Vihaan Patel** | [@v1h44n17](https://github.com/v1h44n17) | — | macOS 27.3 (arm64) · Go 1.26.4 · Node 26 — `go test -race ./...`, cross-build for linux/windows/darwin on amd64 + arm64, and the Next.js UI suite | [5 merged PRs](https://github.com/FaultPlane/FaultPlane/pulls?q=is%3Apr+author%3Av1h44n17+is%3Amerged) |
 | **Open Slot** | [Join via Issue #443](https://github.com) | Your LinkedIn | OpenAI / LangGraph / Ollama / Claude Code | [Submit Proof](https://github.com) |
 
 ---
