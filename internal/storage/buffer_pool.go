@@ -153,21 +153,40 @@ func (p *BufferPool) GetSlot(slotID uint32) *CacheLineSlot {
 	return &p.slots[slotID]
 }
 
-// VerifyCacheAlignment checks that all slots are aligned across 64-byte structural intervals.
-func (p *BufferPool) VerifyCacheAlignment() bool {
-	if len(p.slots) < 2 {
+// cacheLineAligned reports whether count slots of the given stride, starting
+// at base, each begin on a cache-line boundary.
+//
+// Both conditions matter, and the base is the one that was previously never
+// checked: if base is not a multiple of CacheLineSize then every slot
+// straddles two cache lines and each line is shared by two adjacent slots,
+// which is exactly the false sharing the padding in CacheLineSlot exists to
+// prevent. Comparing slots against each other cannot detect this, because a
+// fixed stride makes every inter-slot distance a multiple of the stride by
+// construction.
+func cacheLineAligned(base, stride uintptr, count int) bool {
+	if count <= 0 {
 		return true
 	}
 
-	baseAddr := uintptr(unsafe.Pointer(&p.slots[0]))
-	for i := 1; i < len(p.slots); i++ {
-		slotAddr := uintptr(unsafe.Pointer(&p.slots[i]))
-		diff := slotAddr - baseAddr
-		if diff%uintptr(CacheLineSize) != 0 {
-			return false
-		}
+	if stride == 0 || stride%CacheLineSize != 0 {
+		return false
 	}
-	return true
+
+	return base%CacheLineSize == 0
+}
+
+// VerifyCacheAlignment reports whether every slot starts on a 64-byte
+// boundary, so that no two slots share a cache line.
+func (p *BufferPool) VerifyCacheAlignment() bool {
+	if len(p.slots) == 0 {
+		return true
+	}
+
+	return cacheLineAligned(
+		uintptr(unsafe.Pointer(&p.slots[0])),
+		unsafe.Sizeof(CacheLineSlot{}),
+		len(p.slots),
+	)
 }
 
 // SlotSnapshot holds telemetry data for a single slot in the 3D matrix.
@@ -268,7 +287,7 @@ func (p *BufferPool) Snapshot() BufferPoolSnapshot {
 			ActiveTokens:     atomic.LoadUint32(&slot.ActiveTokens),
 			AccessCount:      atomic.LoadUint64(&slot.AccessCount),
 			MemoryOffsetHex:  fmt.Sprintf("0x%04X", offset),
-			CacheLineAligned: (offset % uintptr(CacheLineSize)) == 0,
+			CacheLineAligned: slotAddr%uintptr(CacheLineSize) == 0,
 			ColorChannel:     GetTenantNeonColor(slot.DomainKey, flags),
 		}
 	}

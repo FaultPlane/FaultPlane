@@ -15,18 +15,69 @@ func TestCacheLineSlotSizeIsExactly64Bytes(t *testing.T) {
 }
 
 func TestBufferPoolCacheAlignment(t *testing.T) {
-	pool := NewBufferPool(64)
+	for _, capacity := range []int{1, 2, 3, 7, 16, 64, 129} {
+		pool := NewBufferPool(capacity)
 
-	if !pool.VerifyCacheAlignment() {
-		t.Fatalf("BufferPool slots must all be separated across 64-byte structural boundaries")
+		if !pool.VerifyCacheAlignment() {
+			t.Errorf("capacity %d: slots must each start on a 64-byte boundary", capacity)
+		}
+
+		// Assert the absolute address of every slot, not its offset from
+		// slot 0. Offsets are a multiple of 64 by construction, so checking
+		// them can never fail and proves nothing.
+		for i := range pool.slots {
+			addr := uintptr(unsafe.Pointer(&pool.slots[i]))
+			if addr%64 != 0 {
+				t.Errorf("capacity %d: slot %d at 0x%X straddles two cache lines", capacity, i, addr)
+			}
+		}
+	}
+}
+
+// The previous implementation compared slots against each other, which a
+// fixed 64-byte stride makes unconditionally true. These assert that the
+// replacement can actually report a misaligned layout.
+func TestCacheLineAlignedRejectsMisalignedBase(t *testing.T) {
+	const stride = uintptr(CacheLineSize)
+
+	if !cacheLineAligned(0x1000, stride, 64) {
+		t.Errorf("a 64-byte aligned base must be accepted")
 	}
 
-	baseAddr := uintptr(unsafe.Pointer(&pool.slots[0]))
-	for i := 0; i < len(pool.slots); i++ {
+	for _, base := range []uintptr{0x1008, 0x1010, 0x1020, 0x1030, 0x103F} {
+		if cacheLineAligned(base, stride, 64) {
+			t.Errorf("base 0x%X is not on a cache-line boundary and must be rejected", base)
+		}
+	}
+}
+
+func TestCacheLineAlignedRejectsInvalidStride(t *testing.T) {
+	if cacheLineAligned(0x1000, 0, 8) {
+		t.Errorf("a zero stride must be rejected")
+	}
+	if cacheLineAligned(0x1000, CacheLineSize-8, 8) {
+		t.Errorf("a stride shorter than a cache line packs slots onto shared lines and must be rejected")
+	}
+	if !cacheLineAligned(0x1000, CacheLineSize*2, 8) {
+		t.Errorf("a stride of whole cache lines keeps slots on separate lines and must be accepted")
+	}
+}
+
+func TestCacheLineAlignedEmptyPool(t *testing.T) {
+	if !cacheLineAligned(0x1001, CacheLineSize, 0) {
+		t.Errorf("an empty pool has no slots to misalign")
+	}
+}
+
+func TestSnapshotReportsAbsoluteSlotAlignment(t *testing.T) {
+	pool := NewBufferPool(8)
+	snap := pool.Snapshot()
+
+	for i, slot := range snap.Slots {
 		addr := uintptr(unsafe.Pointer(&pool.slots[i]))
-		diff := addr - baseAddr
-		if diff%64 != 0 {
-			t.Errorf("Slot %d offset %d is not a multiple of 64 bytes", i, diff)
+		if want := addr%64 == 0; slot.CacheLineAligned != want {
+			t.Errorf("slot %d: CacheLineAligned = %v, want %v for address 0x%X",
+				i, slot.CacheLineAligned, want, addr)
 		}
 	}
 }
