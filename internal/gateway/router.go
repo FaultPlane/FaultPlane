@@ -118,6 +118,12 @@ func (r *Router) registerRoutes(
 	engine *RoutingEngine,
 	verifier auth.TokenVerifier,
 ) {
+	// OpenAI-compatible Ollama chat completions proxy.
+	r.mux.Handle(
+		"/v1/chat/completions",
+		newChatCompletionsProxy(),
+	)
+
 	r.mux.HandleFunc(
 		"/health",
 		healthHandler(registry),

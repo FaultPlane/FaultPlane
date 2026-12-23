@@ -1,0 +1,243 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+const (
+	defaultOllamaBaseURL = "http://localhost:11434/v1"
+	chatCompletionsPath  = "/chat/completions"
+)
+
+type chatCompletionsProxy struct {
+	client     *http.Client
+	primaryURL string
+	backupURL  string
+}
+
+func newChatCompletionsProxy() http.Handler {
+	primaryURL := getProxyEnv(
+		"OLLAMA_BASE_URL",
+		getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
+	)
+
+	backupURL := getProxyEnv("BACKUP_UPSTREAM_URL", "")
+
+	return &chatCompletionsProxy{
+		client: &http.Client{
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 30 * time.Second,
+			},
+		},
+		primaryURL: strings.TrimRight(primaryURL, "/"),
+		backupURL:  strings.TrimRight(backupURL, "/"),
+	}
+}
+
+func getProxyEnv(key, fallback string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func (p *chatCompletionsProxy) ServeHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		return
+	}
+
+	primaryResponse, err := p.forward(
+		r.Context(),
+		p.primaryURL,
+		body,
+		r,
+	)
+
+	if err != nil {
+		if p.backupURL == "" {
+			http.Error(
+				w,
+				"primary upstream unavailable: "+err.Error(),
+				http.StatusBadGateway,
+			)
+			return
+		}
+
+		primaryResponse, err = p.forward(
+			r.Context(),
+			p.backupURL,
+			body,
+			r,
+		)
+
+		if err != nil {
+			http.Error(
+				w,
+				"primary and backup upstream unavailable",
+				http.StatusBadGateway,
+			)
+			return
+		}
+	}
+
+	if isFailoverStatus(primaryResponse.StatusCode) &&
+		p.backupURL != "" {
+
+		primaryResponse.Body.Close()
+
+		backupResponse, backupErr := p.forward(
+			r.Context(),
+			p.backupURL,
+			body,
+			r,
+		)
+
+		if backupErr != nil {
+			http.Error(
+				w,
+				"backup upstream unavailable",
+				http.StatusBadGateway,
+			)
+			return
+		}
+
+		primaryResponse = backupResponse
+	}
+
+	defer primaryResponse.Body.Close()
+
+	copyProxyHeaders(w.Header(), primaryResponse.Header)
+
+	w.WriteHeader(primaryResponse.StatusCode)
+
+	if err := streamResponse(w, primaryResponse.Body); err != nil {
+		return
+	}
+}
+
+func (p *chatCompletionsProxy) forward(
+	ctx context.Context,
+	baseURL string,
+	body []byte,
+	incoming *http.Request,
+) (*http.Response, error) {
+	targetURL, err := buildUpstreamURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		targetURL,
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	contentType := incoming.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	req.Header.Set("Content-Type", contentType)
+
+	accept := incoming.Header.Get("Accept")
+	if accept == "" {
+		accept = "text/event-stream"
+	}
+	req.Header.Set("Accept", accept)
+
+	if authorization := incoming.Header.Get("Authorization"); authorization != "" {
+		req.Header.Set("Authorization", authorization)
+	}
+
+	return p.client.Do(req)
+}
+
+func buildUpstreamURL(baseURL string) (string, error) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+
+	if parsed.Scheme == "" || parsed.Host == "" {
+		return "", fmt.Errorf("invalid upstream URL: %s", baseURL)
+	}
+
+	parsed.Path = strings.TrimRight(parsed.Path, "/") +
+		chatCompletionsPath
+
+	return parsed.String(), nil
+}
+
+func isFailoverStatus(status int) bool {
+	return status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable
+}
+
+func copyProxyHeaders(
+	destination http.Header,
+	source http.Header,
+) {
+	for _, key := range []string{
+		"Content-Type",
+		"Cache-Control",
+		"X-Accel-Buffering",
+	} {
+		if value := source.Get(key); value != "" {
+			destination.Set(key, value)
+		}
+	}
+}
+
+func streamResponse(
+	w http.ResponseWriter,
+	body io.Reader,
+) error {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return fmt.Errorf("response writer does not support streaming")
+	}
+
+	buffer := make([]byte, 32*1024)
+
+	for {
+		n, readErr := body.Read(buffer)
+
+		if n > 0 {
+			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
+				return writeErr
+			}
+
+			flusher.Flush()
+		}
+
+		if readErr == io.EOF {
+			return nil
+		}
+
+		if readErr != nil {
+			return readErr
+		}
+	}
+}
