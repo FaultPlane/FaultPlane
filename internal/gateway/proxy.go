@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -102,7 +103,9 @@ func (p *chatCompletionsProxy) ServeHTTP(
 	if isFailoverStatus(primaryResponse.StatusCode) &&
 		p.backupURL != "" {
 
-		primaryResponse.Body.Close()
+		if err := primaryResponse.Body.Close(); err != nil {
+			log.Printf("failed to close primary response body: %v", err)
+		}
 
 		backupResponse, backupErr := p.forward(
 			r.Context(),
@@ -123,7 +126,11 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		primaryResponse = backupResponse
 	}
 
-	defer primaryResponse.Body.Close()
+	defer func() {
+		if err := primaryResponse.Body.Close(); err != nil {
+			log.Printf("failed to close primary response body: %v", err)
+		}
+	}()
 
 	copyProxyHeaders(w.Header(), primaryResponse.Header)
 

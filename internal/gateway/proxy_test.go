@@ -22,8 +22,12 @@ func TestChatCompletionsProxyStreamsResponse(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.Header().Set("Cache-Control", "no-cache")
 
-			fmt.Fprint(w, "data: {\"choices\":[]}\n\n")
-			fmt.Fprint(w, "data: [DONE]\n\n")
+			if _, err := fmt.Fprint(w, "data: {\"choices\":[]}\n\n"); err != nil {
+				t.Errorf("failed to write SSE response: %v", err)
+			}
+			if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+				t.Errorf("failed to write SSE completion marker: %v", err)
+			}
 		},
 	))
 	defer upstream.Close()
@@ -72,8 +76,12 @@ func TestChatCompletionsProxyFailsOverOn503(t *testing.T) {
 	backup := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: backup response\n\n")
-			fmt.Fprint(w, "data: [DONE]\n\n")
+			if _, err := fmt.Fprint(w, "data: backup response\n\n"); err != nil {
+				t.Errorf("failed to write backup SSE response: %v", err)
+			}
+			if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+				t.Errorf("failed to write backup SSE completion marker: %v", err)
+			}
 		},
 	))
 	defer backup.Close()
@@ -109,8 +117,12 @@ func TestChatCompletionsProxyFailsOverWhenPrimaryUnreachable(t *testing.T) {
 	backup := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: backup response\n\n")
-			fmt.Fprint(w, "data: [DONE]\n\n")
+			if _, err := fmt.Fprint(w, "data: backup response\n\n"); err != nil {
+				t.Errorf("failed to write backup response: %v", err)
+			}
+			if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil {
+				t.Errorf("failed to write done event: %v", err)
+			}
 		},
 	))
 	defer backup.Close()
