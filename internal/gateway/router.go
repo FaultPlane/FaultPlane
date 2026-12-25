@@ -6,6 +6,7 @@ import (
 	"github.com/devloperdevesh/FaultPlane/experimental/finops"
 	"github.com/devloperdevesh/FaultPlane/internal/api"
 	"github.com/devloperdevesh/FaultPlane/internal/auth"
+	"github.com/devloperdevesh/FaultPlane/internal/billing"
 	"github.com/devloperdevesh/FaultPlane/internal/config"
 	"github.com/devloperdevesh/FaultPlane/internal/control"
 	"github.com/devloperdevesh/FaultPlane/internal/kernel"
@@ -14,7 +15,8 @@ import (
 )
 
 type Router struct {
-	mux *http.ServeMux
+	mux   *http.ServeMux
+	meter *billing.Meter
 }
 
 func NewRouter(
@@ -78,12 +80,17 @@ func NewRouterWithEngineAndVerifier(
 	engine *RoutingEngine,
 	verifier auth.TokenVerifier,
 ) http.Handler {
-	r := &Router{
-		mux: http.NewServeMux(),
-	}
-
+	cfg := config.Load()
+	meter := billing.NewMeter(cfg.StripeWebhookSecret)
 	if engine == nil {
 		engine = NewRoutingEngine()
+	}
+	profile := engine.Profile()
+	meter.SetHardwareProfile(string(profile.ActiveTrack), profile.HasAVX512F)
+
+	r := &Router{
+		mux:   http.NewServeMux(),
+		meter: meter,
 	}
 
 	r.registerRoutes(
@@ -99,9 +106,10 @@ func NewRouterWithEngineAndVerifier(
 		verifier,
 	)
 
-	return TelemetryMiddleware(
+	return TelemetryMiddlewareWithMeter(
 		collector,
 		telemetryStore,
+		r.meter,
 		r,
 	)
 }
@@ -121,7 +129,7 @@ func (r *Router) registerRoutes(
 	// OpenAI-compatible Ollama chat completions proxy.
 	r.mux.Handle(
 		"/v1/chat/completions",
-		newChatCompletionsProxy(),
+		newChatCompletionsProxyWithMeter(r.meter),
 	)
 
 	r.mux.HandleFunc(
@@ -168,6 +176,31 @@ func (r *Router) registerRoutes(
 	r.mux.Handle(
 		"/api/finops",
 		finops.NewHandler(registry),
+	)
+
+	r.mux.Handle(
+		"/api/billing/ledger",
+		api.BillingLedgerHandler(r.meter),
+	)
+
+	r.mux.Handle(
+		"/api/billing/quota",
+		api.BillingQuotaHandler(r.meter),
+	)
+
+	r.mux.Handle(
+		"/api/billing/ingest",
+		api.BillingMeterEventHandler(r.meter),
+	)
+
+	r.mux.Handle(
+		"/api/billing/license/verify",
+		api.BillingLicenseVerifyHandler(r.meter),
+	)
+
+	r.mux.Handle(
+		"/api/billing/stripe/webhook",
+		api.BillingStripeWebhookHandler(r.meter),
 	)
 
 	r.mux.Handle(

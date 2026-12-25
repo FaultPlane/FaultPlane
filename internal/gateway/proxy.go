@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/devloperdevesh/FaultPlane/internal/billing"
 )
 
 const (
@@ -22,9 +24,14 @@ type chatCompletionsProxy struct {
 	client     *http.Client
 	primaryURL string
 	backupURL  string
+	meter      *billing.Meter
 }
 
 func newChatCompletionsProxy() http.Handler {
+	return newChatCompletionsProxyWithMeter(nil)
+}
+
+func newChatCompletionsProxyWithMeter(meter *billing.Meter) http.Handler {
 	primaryURL := getProxyEnv(
 		"OLLAMA_BASE_URL",
 		getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
@@ -40,6 +47,7 @@ func newChatCompletionsProxy() http.Handler {
 		},
 		primaryURL: strings.TrimRight(primaryURL, "/"),
 		backupURL:  strings.TrimRight(backupURL, "/"),
+		meter:      meter,
 	}
 }
 
@@ -66,6 +74,8 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		return
 	}
 
+	failedOver := false
+
 	primaryResponse, err := p.forward(
 		r.Context(),
 		p.primaryURL,
@@ -83,6 +93,7 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			return
 		}
 
+		failedOver = true
 		primaryResponse, err = p.forward(
 			r.Context(),
 			p.backupURL,
@@ -107,6 +118,7 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			log.Printf("failed to close primary response body: %v", err)
 		}
 
+		failedOver = true
 		backupResponse, backupErr := p.forward(
 			r.Context(),
 			p.backupURL,
@@ -131,6 +143,22 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			log.Printf("failed to close primary response body: %v", err)
 		}
 	}()
+
+	if p.meter != nil {
+		tenantID := strings.TrimSpace(r.Header.Get("X-FaultPlane-Tenant-ID"))
+		if tenantID == "" {
+			tenantID = "default-workspace"
+		}
+		var masked uint64
+		if failedOver && primaryResponse.StatusCode < 500 {
+			masked = 1
+		}
+		var chunkedIngress uint64
+		if r.ContentLength < 0 {
+			chunkedIngress = uint64(len(body))
+		}
+		p.meter.ObserveTenantTraffic(tenantID, chunkedIngress, 0, 0, 1, masked, 1)
+	}
 
 	copyProxyHeaders(w.Header(), primaryResponse.Header)
 
