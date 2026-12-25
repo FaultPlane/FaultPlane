@@ -33,10 +33,6 @@ func newChatCompletionsProxy() http.Handler {
 	return newChatCompletionsProxyWithMeterAndVerifier(nil, nil)
 }
 
-func newChatCompletionsProxyWithMeter(meter *billing.Meter) http.Handler {
-	return newChatCompletionsProxyWithMeterAndVerifier(meter, nil)
-}
-
 func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier auth.TokenVerifier) http.Handler {
 	primaryURL := getProxyEnv(
 		"OLLAMA_BASE_URL",

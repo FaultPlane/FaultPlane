@@ -93,6 +93,8 @@ func BuildLedger(meter *Meter, now time.Time) LedgerResponse {
 	}
 
 	nowUTC := now.UTC()
+	// Evaluate license expiry first so policy reflects any Free Core downgrade cleanly.
+	licenseStatus := meter.license.StatusAt(nowUTC, meter)
 	frame := meter.PublishAggregateFrame(nowUTC)
 	policy := meter.Policy()
 
@@ -115,16 +117,17 @@ func BuildLedger(meter *Meter, now time.Time) LedgerResponse {
 	netUSD := CalculateMeteredUSD(billableLoops, rate)
 
 	var remaining uint64
-	exceeded := false
-	utilization := 0.0
+	var exceeded bool
+	var utilization float64
 	if policy.QuotaLimitLoops > 0 {
 		if frame.FailureMaskedLoops >= policy.QuotaLimitLoops {
-			remaining = 0
 			exceeded = true
 		} else {
 			remaining = policy.QuotaLimitLoops - frame.FailureMaskedLoops
 		}
 		utilization = (float64(frame.FailureMaskedLoops) / float64(policy.QuotaLimitLoops)) * 100.0
+	} else {
+		exceeded = policy.HardCapEnabled && frame.FailureMaskedLoops > 0
 	}
 
 	quotaStatus := "WITHIN_QUOTA"
@@ -142,37 +145,6 @@ func BuildLedger(meter *Meter, now time.Time) LedgerResponse {
 	hwTrack := meter.hardwareTrack
 	hasAVX := meter.hasAVX512
 	meter.hwMu.RUnlock()
-
-	licenseStatus := meter.license.StatusAt(nowUTC, meter)
-	// Refresh policy after expiry check so expired licenses revert Quota summary cleanly.
-	policy = meter.Policy()
-	if policy.RateUSDPer1kLoops > 0 {
-		rate = policy.RateUSDPer1kLoops
-	}
-	if policy.QuotaLimitLoops > 0 {
-		if frame.FailureMaskedLoops >= policy.QuotaLimitLoops {
-			remaining = 0
-			exceeded = true
-		} else {
-			remaining = policy.QuotaLimitLoops - frame.FailureMaskedLoops
-			exceeded = false
-		}
-		utilization = (float64(frame.FailureMaskedLoops) / float64(policy.QuotaLimitLoops)) * 100.0
-	} else {
-		remaining = 0
-		exceeded = policy.HardCapEnabled && frame.FailureMaskedLoops > 0
-		utilization = 0.0
-	}
-	quotaStatus = "WITHIN_QUOTA"
-	if exceeded {
-		if policy.HardCapEnabled {
-			quotaStatus = "ENFORCED_HARD_LIMIT"
-		} else {
-			quotaStatus = "OVERAGE_SOFT_WARN"
-		}
-	} else if utilization >= 80.0 {
-		quotaStatus = "WARNING_80PCT"
-	}
 
 	stripeSnapshot := meter.stripe.Snapshot(billableLoops, nowUTC)
 	tenants := meter.snapshotTenants(rate)
