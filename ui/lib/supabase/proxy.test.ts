@@ -70,6 +70,9 @@ describe("proxy authentication", () => {
     "/settings",
     "/api/runtime/status",
     "/api/runtime-api-keys",
+    "/api/billing/ledger",
+    "/api/billing/action",
+    "/api/billing/stripe",
   ])("allows localhost development preview for %s only", async (path) => {
     vi.stubEnv("NODE_ENV", "development");
     mocks.getSupabaseConfig.mockImplementation(() => {

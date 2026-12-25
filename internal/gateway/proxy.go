@@ -11,6 +11,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/devloperdevesh/FaultPlane/internal/auth"
+	"github.com/devloperdevesh/FaultPlane/internal/billing"
 )
 
 const (
@@ -22,9 +25,15 @@ type chatCompletionsProxy struct {
 	client     *http.Client
 	primaryURL string
 	backupURL  string
+	meter      *billing.Meter
+	verifier   auth.TokenVerifier
 }
 
 func newChatCompletionsProxy() http.Handler {
+	return newChatCompletionsProxyWithMeterAndVerifier(nil, nil)
+}
+
+func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier auth.TokenVerifier) http.Handler {
 	primaryURL := getProxyEnv(
 		"OLLAMA_BASE_URL",
 		getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
@@ -40,6 +49,8 @@ func newChatCompletionsProxy() http.Handler {
 		},
 		primaryURL: strings.TrimRight(primaryURL, "/"),
 		backupURL:  strings.TrimRight(backupURL, "/"),
+		meter:      meter,
+		verifier:   verifier,
 	}
 }
 
@@ -66,6 +77,8 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		return
 	}
 
+	failedOver := false
+
 	primaryResponse, err := p.forward(
 		r.Context(),
 		p.primaryURL,
@@ -83,6 +96,7 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			return
 		}
 
+		failedOver = true
 		primaryResponse, err = p.forward(
 			r.Context(),
 			p.backupURL,
@@ -107,6 +121,7 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			log.Printf("failed to close primary response body: %v", err)
 		}
 
+		failedOver = true
 		backupResponse, backupErr := p.forward(
 			r.Context(),
 			p.backupURL,
@@ -132,6 +147,29 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		}
 	}()
 
+	if p.meter != nil {
+		tenantID := p.resolveAuthenticatedTenant(r)
+		reqState := meterRequestStateFromContext(r.Context())
+		if reqState != nil {
+			reqState.setTenantID(tenantID)
+		}
+
+		var masked uint64
+		if failedOver && primaryResponse.StatusCode >= http.StatusOK && primaryResponse.StatusCode < http.StatusMultipleChoices {
+			masked = 1
+		}
+
+		if reqState != nil {
+			if masked > 0 {
+				reqState.addCommittedMasked(masked)
+			}
+			// Ingress bytes (including chunked uploads) are captured uniformly by TelemetryMiddlewareWithMeter.
+			p.meter.CommitReservedTenantTraffic(tenantID, 0, 0, 0, 1, masked, 1)
+		} else {
+			p.meter.ObserveTenantTraffic(tenantID, 0, 0, 0, 1, masked, 1)
+		}
+	}
+
 	copyProxyHeaders(w.Header(), primaryResponse.Header)
 
 	w.WriteHeader(primaryResponse.StatusCode)
@@ -139,6 +177,28 @@ func (p *chatCompletionsProxy) ServeHTTP(
 	if err := streamResponse(w, primaryResponse.Body); err != nil {
 		return
 	}
+}
+
+func (p *chatCompletionsProxy) resolveAuthenticatedTenant(r *http.Request) string {
+	if userID, ok := auth.UserIDFromContext(r.Context()); ok {
+		if normalized, valid := billing.NormalizeTenantID("user:" + userID); valid {
+			return normalized
+		}
+	}
+	if p.verifier != nil && p.verifier.Configured() {
+		authValues := r.Header.Values("Authorization")
+		if len(authValues) == 1 {
+			parts := strings.Fields(authValues[0])
+			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && parts[1] != "" {
+				if userID, err := p.verifier.Verify(r.Context(), parts[1]); err == nil && userID != "" {
+					if normalized, valid := billing.NormalizeTenantID("user:" + userID); valid {
+						return normalized
+					}
+				}
+			}
+		}
+	}
+	return "default-workspace"
 }
 
 func (p *chatCompletionsProxy) forward(
