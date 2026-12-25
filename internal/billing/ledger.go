@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -142,26 +143,42 @@ func BuildLedger(meter *Meter, now time.Time) LedgerResponse {
 	hasAVX := meter.hasAVX512
 	meter.hwMu.RUnlock()
 
-	licenseStatus := meter.license.Status()
+	licenseStatus := meter.license.StatusAt(nowUTC, meter)
+	// Refresh policy after expiry check so expired licenses revert Quota summary cleanly.
+	policy = meter.Policy()
+	if policy.RateUSDPer1kLoops > 0 {
+		rate = policy.RateUSDPer1kLoops
+	}
+	if policy.QuotaLimitLoops > 0 {
+		if frame.FailureMaskedLoops >= policy.QuotaLimitLoops {
+			remaining = 0
+			exceeded = true
+		} else {
+			remaining = policy.QuotaLimitLoops - frame.FailureMaskedLoops
+			exceeded = false
+		}
+		utilization = (float64(frame.FailureMaskedLoops) / float64(policy.QuotaLimitLoops)) * 100.0
+	} else {
+		remaining = 0
+		exceeded = policy.HardCapEnabled && frame.FailureMaskedLoops > 0
+		utilization = 0.0
+	}
+	quotaStatus = "WITHIN_QUOTA"
+	if exceeded {
+		if policy.HardCapEnabled {
+			quotaStatus = "ENFORCED_HARD_LIMIT"
+		} else {
+			quotaStatus = "OVERAGE_SOFT_WARN"
+		}
+	} else if utilization >= 80.0 {
+		quotaStatus = "WARNING_80PCT"
+	}
+
 	stripeSnapshot := meter.stripe.Snapshot(billableLoops, nowUTC)
 	tenants := meter.snapshotTenants(rate)
 
 	ledgerID := fmt.Sprintf("FP-BILL-%d", nowUTC.Unix())
-	digestInput := fmt.Sprintf(
-		"%s|%s|%d|%d|%d|%d|%.6f|%.6f|%t",
-		ledgerID,
-		nowUTC.Format(time.RFC3339Nano),
-		frame.IngestedBytes,
-		frame.EgressBytes,
-		frame.FailureMaskedLoops,
-		frame.ToolCallHops,
-		grossUSD,
-		netUSD,
-		licenseStatus.Verified,
-	)
-	sum := sha256.Sum256([]byte(digestInput))
-
-	return LedgerResponse{
+	ledger := LedgerResponse{
 		LedgerID:    ledgerID,
 		GeneratedAt: nowUTC,
 		DataSource:  "Layer 4 Sub-Kernel Atomic CAS Wire Counters",
@@ -201,12 +218,44 @@ func BuildLedger(meter *Meter, now time.Time) LedgerResponse {
 			Exceeded:           exceeded,
 			Status:             quotaStatus,
 		},
-		License:            licenseStatus,
-		Stripe:             stripeSnapshot,
-		AggregateFrame:     frame,
-		Tenants:            tenants,
-		LedgerDigestSHA256: hex.EncodeToString(sum[:]),
+		License:        licenseStatus,
+		Stripe:         stripeSnapshot,
+		AggregateFrame: frame,
+		Tenants:        tenants,
 	}
+	if digest, err := ComputeLedgerDigestSHA256(ledger); err == nil {
+		ledger.LedgerDigestSHA256 = digest
+	}
+	return ledger
+}
+
+// ComputeLedgerDigestSHA256 hashes a canonical JSON serialization of the complete ledger,
+// excluding only LedgerDigestSHA256 itself.
+func ComputeLedgerDigestSHA256(ledger LedgerResponse) (string, error) {
+	ledger.LedgerDigestSHA256 = ""
+	canonical, err := json.Marshal(ledger)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func sanitizeCSVCell(value string) string {
+	if value == "" {
+		return ""
+	}
+	first := value[0]
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	var trimmedFirst byte
+	if trimmed != "" {
+		trimmedFirst = trimmed[0]
+	}
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' ||
+		trimmedFirst == '=' || trimmedFirst == '+' || trimmedFirst == '-' || trimmedFirst == '@' {
+		return "'" + value
+	}
+	return value
 }
 
 // FormatLedgerCSV renders an enterprise-auditable CSV ledger suitable for finance exports.
@@ -215,11 +264,30 @@ func FormatLedgerCSV(ledger LedgerResponse) (string, error) {
 	w := csv.NewWriter(&b)
 
 	rows := [][]string{
-		{"section", "id_or_tenant", "plan_tier", "ingested_bytes", "egress_bytes", "wire_packets", "inference_loops", "failure_masked_loops", "tool_call_hops", "gross_metered_usd", "net_billable_usd", "rate_per_1k_usd", "status", "digest_sha256"},
+		{
+			"section",
+			"id_or_tenant",
+			"event_type",
+			"plan_tier",
+			"ingested_bytes",
+			"egress_bytes",
+			"wire_packets",
+			"inference_loops",
+			"failure_masked_loops",
+			"tool_call_hops",
+			"gross_metered_usd",
+			"net_billable_usd",
+			"rate_per_1k_usd",
+			"stripe_settlement_amount",
+			"stripe_currency",
+			"status",
+			"digest_sha256",
+		},
 		{
 			"SUMMARY",
-			ledger.LedgerID,
-			ledger.Quota.PlanTier,
+			sanitizeCSVCell(ledger.LedgerID),
+			"",
+			sanitizeCSVCell(ledger.Quota.PlanTier),
 			strconv.FormatUint(ledger.WireMetrics.IngestedBytes, 10),
 			strconv.FormatUint(ledger.WireMetrics.EgressBytes, 10),
 			strconv.FormatUint(ledger.WireMetrics.WirePackets, 10),
@@ -229,16 +297,19 @@ func FormatLedgerCSV(ledger LedgerResponse) (string, error) {
 			fmt.Sprintf("%.6f", ledger.CostSummary.GrossMeteredUSD),
 			fmt.Sprintf("%.6f", ledger.CostSummary.NetBillableUSD),
 			fmt.Sprintf("%.4f", ledger.CostSummary.RateUSDPerThousandLoops),
-			ledger.Quota.Status,
-			ledger.LedgerDigestSHA256,
+			"",
+			"",
+			sanitizeCSVCell(ledger.Quota.Status),
+			sanitizeCSVCell(ledger.LedgerDigestSHA256),
 		},
 	}
 
 	for _, tenant := range ledger.Tenants {
 		rows = append(rows, []string{
 			"TENANT",
-			tenant.TenantID,
-			ledger.Quota.PlanTier,
+			sanitizeCSVCell(tenant.TenantID),
+			"",
+			sanitizeCSVCell(ledger.Quota.PlanTier),
 			strconv.FormatUint(tenant.IngestedBytes, 10),
 			strconv.FormatUint(tenant.EgressBytes, 10),
 			strconv.FormatUint(tenant.WirePackets, 10),
@@ -248,27 +319,32 @@ func FormatLedgerCSV(ledger LedgerResponse) (string, error) {
 			fmt.Sprintf("%.6f", tenant.GrossMeteredUSD),
 			"",
 			fmt.Sprintf("%.4f", ledger.CostSummary.RateUSDPerThousandLoops),
-			ledger.License.Status,
-			ledger.LedgerDigestSHA256,
+			"",
+			"",
+			sanitizeCSVCell(ledger.License.Status),
+			sanitizeCSVCell(ledger.LedgerDigestSHA256),
 		})
 	}
 
 	for _, wh := range ledger.Stripe.RecentWebhooks {
 		rows = append(rows, []string{
 			"STRIPE_WEBHOOK",
-			wh.EventID,
-			wh.EventType,
-			"0",
-			"0",
-			"0",
-			"0",
-			"0",
-			"0",
-			fmt.Sprintf("%.2f", wh.AmountUSD),
-			fmt.Sprintf("%.2f", wh.AmountUSD),
+			sanitizeCSVCell(wh.EventID),
+			sanitizeCSVCell(wh.EventType),
 			"",
-			wh.Status,
-			ledger.LedgerDigestSHA256,
+			"0",
+			"0",
+			"0",
+			"0",
+			"0",
+			"0",
+			"",
+			"",
+			"",
+			fmt.Sprintf("%.2f", wh.NativeAmount),
+			sanitizeCSVCell(wh.Currency),
+			sanitizeCSVCell(wh.Status),
+			sanitizeCSVCell(ledger.LedgerDigestSHA256),
 		})
 	}
 

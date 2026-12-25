@@ -122,6 +122,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
@@ -175,5 +176,65 @@ describe("MeteredBillingLedgerView", () => {
     expect(container.textContent).toContain("Daemon Offline");
     expect(container.textContent).toContain("Live daemon counters unavailable");
     expect(container.textContent).toContain("Zero fabricated billing revenue is displayed.");
+  });
+
+  it("preserves dirty quota edits across 4s polls, clamps aria-valuenow, and omits client public_key_hex", async () => {
+    vi.useFakeTimers();
+    const overQuotaLedger: MeteredBillingLedger = {
+      ...SAMPLE_LEDGER,
+      quota: {
+        ...SAMPLE_LEDGER.quota,
+        quota_limit_loops: 10_000,
+        used_loops: 25_000,
+        exceeded: true,
+        status: "OVERAGE_SOFT_WARN",
+      },
+      license: {
+        ...SAMPLE_LEDGER.license,
+        issuer_key_configured: true,
+        pinned_public_key_hash: "a1b2c3d4e5f60708",
+      },
+    };
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ connected: true, ledger: overQuotaLedger }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(<MeteredBillingLedgerView />);
+      await Promise.resolve();
+    });
+
+    // Progressbar clamps aria-valuenow <= aria-valuemax when over soft quota
+    const progressbar = container.querySelector<HTMLElement>('[role="progressbar"]');
+    expect(progressbar?.getAttribute("aria-valuemax")).toBe("10000");
+    expect(progressbar?.getAttribute("aria-valuenow")).toBe("10000");
+
+    // Edit quota input (dirty form state must survive 4s poll)
+    const quotaInput = container.querySelector<HTMLInputElement>("#fp-quota-limit");
+    expect(quotaInput?.value).toBe("10000");
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(quotaInput, "4200000");
+      quotaInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(quotaInput?.value).toBe("4200000");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4100);
+    });
+    expect(quotaInput?.value).toBe("4200000");
+
+    // Open license verifier form -> accessible labels exist, public_key_hex field is gone
+    const licenseToggle = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Verify Signed Ed25519 License"),
+    );
+    await act(async () => {
+      licenseToggle?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(container.querySelector("#fp-lic-id")).not.toBeNull();
+    expect(container.querySelector('label[for="fp-lic-sig"]')).not.toBeNull();
+    expect(container.textContent).toContain("FAULTPLANE_LICENSE_PUBLIC_KEY");
+    expect(container.querySelector('input[placeholder*="Public Key"]')).toBeNull();
+
+    vi.useRealTimers();
   });
 });

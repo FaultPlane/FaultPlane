@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   CheckCircle2,
@@ -59,6 +59,7 @@ export default function MeteredBillingLedgerView() {
   // Quota form state synced only when operator opens/edits or explicitly initializes
   const [quotaInput, setQuotaInput] = useState("1000000");
   const [hardCapInput, setHardCapInput] = useState(false);
+  const quotaFormDirtyRef = useRef(false);
   const [savingQuota, setSavingQuota] = useState(false);
   const [ingestingBurst, setIngestingBurst] = useState(false);
 
@@ -72,7 +73,6 @@ export default function MeteredBillingLedgerView() {
   const [licOrg, setLicOrg] = useState("");
   const [licQuota, setLicQuota] = useState("5000000");
   const [licExpires, setLicExpires] = useState("2027-12-31T23:59:59Z");
-  const [licPubKey, setLicPubKey] = useState("");
   const [licSig, setLicSig] = useState("");
   const [verifyingLicense, setVerifyingLicense] = useState(false);
 
@@ -109,7 +109,7 @@ export default function MeteredBillingLedgerView() {
         const next = await fetchLedger(controller.signal);
         if (!active) return;
         setBridge(next);
-        if (next.connected) {
+        if (next.connected && !quotaFormDirtyRef.current) {
           setQuotaInput(String(next.ledger.quota.quota_limit_loops));
           setHardCapInput(next.ledger.quota.hard_cap_enabled);
         }
@@ -138,6 +138,7 @@ export default function MeteredBillingLedgerView() {
       const next = await fetchLedger();
       setBridge(next);
       if (next.connected) {
+        quotaFormDirtyRef.current = false;
         setQuotaInput(String(next.ledger.quota.quota_limit_loops));
         setHardCapInput(next.ledger.quota.hard_cap_enabled);
         setActionNotice({ kind: "ok", text: "Synchronized Layer 4 CAS counters from Go daemon." });
@@ -200,6 +201,9 @@ export default function MeteredBillingLedgerView() {
         setActionNotice({ kind: "error", text: data.error ?? "Failed to update quota policy." });
         return;
       }
+      quotaFormDirtyRef.current = false;
+      setQuotaInput(String(data.ledger.quota.quota_limit_loops));
+      setHardCapInput(data.ledger.quota.hard_cap_enabled);
       setBridge({ connected: true, ledger: data.ledger });
       setActionNotice({
         kind: "ok",
@@ -274,7 +278,6 @@ export default function MeteredBillingLedgerView() {
               expires_at: licExpires.trim(),
               hardware_fingerprint: ledger?.license.hardware_fingerprint ?? "*",
             },
-            public_key_hex: licPubKey.trim(),
             signature_hex: licSig.trim(),
           },
         }),
@@ -284,6 +287,9 @@ export default function MeteredBillingLedgerView() {
         setActionNotice({ kind: "error", text: data.error ?? "Ed25519 license verification failed." });
         return;
       }
+      quotaFormDirtyRef.current = false;
+      setQuotaInput(String(data.ledger.quota.quota_limit_loops));
+      setHardCapInput(data.ledger.quota.hard_cap_enabled);
       setBridge({ connected: true, ledger: data.ledger });
       setActionNotice({ kind: "ok", text: "Ed25519 hardware-bound license verified via HardwareCryptoEngine." });
     } catch (err) {
@@ -550,7 +556,7 @@ export default function MeteredBillingLedgerView() {
               aria-label="Failure-masked inference loop quota"
               aria-valuemin={0}
               aria-valuemax={Math.max(1, quotaLimit)}
-              aria-valuenow={usedLoops}
+              aria-valuenow={Math.min(Math.max(0, usedLoops), Math.max(1, quotaLimit))}
               className="mt-2 h-2.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"
             >
               <div
@@ -573,7 +579,10 @@ export default function MeteredBillingLedgerView() {
                 min={0}
                 max={1_000_000_000}
                 value={quotaInput}
-                onChange={(e) => setQuotaInput(e.target.value)}
+                onChange={(e) => {
+                  quotaFormDirtyRef.current = true;
+                  setQuotaInput(e.target.value);
+                }}
                 className="mt-1.5 w-full rounded-lg border border-zinc-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
@@ -582,7 +591,10 @@ export default function MeteredBillingLedgerView() {
               <input
                 type="checkbox"
                 checked={hardCapInput}
-                onChange={(e) => setHardCapInput(e.target.checked)}
+                onChange={(e) => {
+                  quotaFormDirtyRef.current = true;
+                  setHardCapInput(e.target.checked);
+                }}
                 className="rounded border-zinc-300"
               />
               <span>Enforce Hard Cap in L4 Gateway (HTTP 429 on /v1/* once reached)</span>
@@ -817,58 +829,92 @@ export default function MeteredBillingLedgerView() {
           </button>
 
           {showLicenseVerifier && (
-            <form onSubmit={(e) => void handleVerifyLicense(e)} className="mt-4 space-y-2 border-t border-zinc-200 pt-4 dark:border-slate-800">
+            <form onSubmit={(e) => void handleVerifyLicense(e)} className="mt-4 space-y-2.5 border-t border-zinc-200 pt-4 dark:border-slate-800">
+              <p className="rounded-lg border border-zinc-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+                {ledger?.license.issuer_key_configured
+                  ? `Trust Root: Server-pinned FAULTPLANE_LICENSE_PUBLIC_KEY (${ledger.license.pinned_public_key_hash ?? "configured"})`
+                  : "Trust Root: Server FAULTPLANE_LICENSE_PUBLIC_KEY is unset (verification fails closed)."}
+              </p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="fp-lic-id" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    License ID
+                  </label>
+                  <input
+                    id="fp-lic-id"
+                    type="text"
+                    placeholder="LIC-ENT-2026-01"
+                    value={licID}
+                    onChange={(e) => setLicID(e.target.value)}
+                    className="mt-1 min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="fp-lic-tenant" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Tenant ID
+                  </label>
+                  <input
+                    id="fp-lic-tenant"
+                    type="text"
+                    placeholder="org-acme"
+                    value={licTenant}
+                    onChange={(e) => setLicTenant(e.target.value)}
+                    className="mt-1 min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="fp-lic-org" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Organization
+                  </label>
+                  <input
+                    id="fp-lic-org"
+                    type="text"
+                    placeholder="Acme Corp"
+                    value={licOrg}
+                    onChange={(e) => setLicOrg(e.target.value)}
+                    className="mt-1 min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="fp-lic-expires" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Expires (RFC3339)
+                  </label>
+                  <input
+                    id="fp-lic-expires"
+                    type="text"
+                    placeholder="2027-12-31T23:59:59Z"
+                    value={licExpires}
+                    onChange={(e) => setLicExpires(e.target.value)}
+                    className="mt-1 min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="fp-lic-quota" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Licensed Quota Loops
+                </label>
                 <input
+                  id="fp-lic-quota"
                   type="text"
-                  placeholder="License ID"
-                  value={licID}
-                  onChange={(e) => setLicID(e.target.value)}
-                  className="min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                />
-                <input
-                  type="text"
-                  placeholder="Tenant ID"
-                  value={licTenant}
-                  onChange={(e) => setLicTenant(e.target.value)}
-                  className="min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                />
-                <input
-                  type="text"
-                  placeholder="Organization"
-                  value={licOrg}
-                  onChange={(e) => setLicOrg(e.target.value)}
-                  className="min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                />
-                <input
-                  type="text"
-                  placeholder="Expires (RFC3339)"
-                  value={licExpires}
-                  onChange={(e) => setLicExpires(e.target.value)}
-                  className="min-w-0 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  placeholder="5000000"
+                  value={licQuota}
+                  onChange={(e) => setLicQuota(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
                 />
               </div>
-              <input
-                type="text"
-                placeholder="Quota Loops (e.g. 5000000)"
-                value={licQuota}
-                onChange={(e) => setLicQuota(e.target.value)}
-                className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="text"
-                placeholder="Ed25519 Public Key (64 hex chars)"
-                value={licPubKey}
-                onChange={(e) => setLicPubKey(e.target.value)}
-                className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="text"
-                placeholder="Ed25519 Signature (128 hex chars)"
-                value={licSig}
-                onChange={(e) => setLicSig(e.target.value)}
-                className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-              />
+              <div>
+                <label htmlFor="fp-lic-sig" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Ed25519 Signature (128 hex chars)
+                </label>
+                <input
+                  id="fp-lic-sig"
+                  type="text"
+                  placeholder="128 hex characters"
+                  value={licSig}
+                  onChange={(e) => setLicSig(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={!connected || verifyingLicense}

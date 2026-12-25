@@ -3,7 +3,9 @@
 package billing
 
 import (
+	"math"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +28,15 @@ const (
 
 	// DefaultEnterpriseQuotaLoops is the default workspace ceiling before alerts/hard enforcement.
 	DefaultEnterpriseQuotaLoops uint64 = 1_000_000
+
+	// MaxDeltaPerOp bounds any single ingestion/reservation increment against uint64 overflow abuse.
+	MaxDeltaPerOp uint64 = 1_000_000_000_000
+
+	// MaxTrackedTenants caps distinct per-tenant counter allocations to prevent unbounded memory growth.
+	MaxTrackedTenants = 256
+
+	// tenantEvictionIdleWindow permits recycling inactive tenant slots when at capacity.
+	tenantEvictionIdleWindow = 1 * time.Hour
 )
 
 // PaddedAtomicCounter isolates a single uint64 atomic counter onto its own
@@ -38,14 +49,34 @@ type PaddedAtomicCounter struct {
 // Compile-time guard ensuring each counter occupies exactly one 64-byte cache line.
 var _ [CacheLineSize]byte = [unsafe.Sizeof(PaddedAtomicCounter{})]byte{}
 
-func (c *PaddedAtomicCounter) casAdd(delta uint64) (newVal uint64, retries uint64) {
+func (c *PaddedAtomicCounter) casAddSafe(delta uint64) (newVal uint64, retries uint64, ok bool) {
+	if delta == 0 {
+		return c.value.Load(), 0, true
+	}
+	for {
+		cur := c.value.Load()
+		if delta > math.MaxUint64-cur {
+			return cur, retries, false
+		}
+		if c.value.CompareAndSwap(cur, cur+delta) {
+			return cur + delta, retries, true
+		}
+		retries++
+	}
+}
+
+func (c *PaddedAtomicCounter) casSubSafe(delta uint64) (newVal uint64, retries uint64) {
 	if delta == 0 {
 		return c.value.Load(), 0
 	}
 	for {
 		cur := c.value.Load()
-		if c.value.CompareAndSwap(cur, cur+delta) {
-			return cur + delta, retries
+		var next uint64
+		if cur > delta {
+			next = cur - delta
+		}
+		if c.value.CompareAndSwap(cur, next) {
+			return next, retries
 		}
 		retries++
 	}
@@ -96,12 +127,14 @@ type Meter struct {
 	wirePackets        PaddedAtomicCounter
 	inferenceLoops     PaddedAtomicCounter
 	failureMaskedLoops PaddedAtomicCounter
+	quotaReservedTotal PaddedAtomicCounter
 	toolCallHops       PaddedAtomicCounter
 	casPointerSwaps    PaddedAtomicCounter
 	casContentionTries PaddedAtomicCounter
 
-	policy atomic.Pointer[MeterPolicy]
-	frame  atomic.Pointer[AggregateFrame]
+	frameMu sync.RWMutex
+	policy  atomic.Pointer[MeterPolicy]
+	frame   atomic.Pointer[AggregateFrame]
 
 	tenantMu sync.RWMutex
 	tenants  map[string]*TenantCounters
@@ -114,12 +147,25 @@ type Meter struct {
 	hasAVX512     bool
 }
 
-// NewMeter creates a zero-initialized consumption meter backed by lock-free CAS counters.
+// MeterConfig configures the billing meter, Stripe webhook verifier, and pinned vendor license key.
+type MeterConfig struct {
+	StripeWebhookSecret string
+	LicensePublicKeyHex string
+}
+
+// NewMeter creates a zero-initialized consumption meter without a pinned license public key.
 func NewMeter(stripeWebhookSecret string) *Meter {
+	return NewMeterWithConfig(MeterConfig{
+		StripeWebhookSecret: stripeWebhookSecret,
+	})
+}
+
+// NewMeterWithConfig creates a zero-initialized consumption meter with explicit Stripe and license issuer configuration.
+func NewMeterWithConfig(cfg MeterConfig) *Meter {
 	m := &Meter{
 		tenants:       make(map[string]*TenantCounters),
-		license:       NewLicenseVerifier(),
-		stripe:        NewStripeWebhookProcessor(stripeWebhookSecret),
+		license:       NewLicenseVerifierWithPublicKey(cfg.LicensePublicKeyHex),
+		stripe:        NewStripeWebhookProcessor(cfg.StripeWebhookSecret),
 		hardwareTrack: "Unreported (Host CPU profile pending)",
 	}
 
@@ -195,51 +241,145 @@ func (m *Meter) UpdatePolicy(quotaLimitLoops uint64, hardCap bool, planTier stri
 			UpdatedAt:         now,
 		}
 		if m.policy.CompareAndSwap(current, next) {
-			m.casPointerSwaps.casAdd(1)
+			m.casPointerSwaps.casAddSafe(1)
 			return *next
 		}
-		m.casContentionTries.casAdd(1)
+		m.casContentionTries.casAddSafe(1)
 	}
 }
 
+// DowngradeToFreeCore revokes enterprise license elevation while preserving stricter hard caps.
+func (m *Meter) DowngradeToFreeCore() {
+	if m == nil {
+		return
+	}
+	cur := m.Policy()
+	targetLimit := DefaultEnterpriseQuotaLoops
+	if cur.HardCapEnabled && cur.QuotaLimitLoops > 0 && cur.QuotaLimitLoops < targetLimit {
+		targetLimit = cur.QuotaLimitLoops
+	}
+	m.UpdatePolicy(targetLimit, cur.HardCapEnabled, "FaultPlane Free Core")
+}
+
 // ObserveWireHotPath records Layer 4 packet bytes and loop increments directly into
-// padded lock-free CAS counters with zero heap allocations.
+// padded lock-free CAS counters with zero heap allocations and uint64 overflow protection.
 func (m *Meter) ObserveWireHotPath(ingressBytes, egressBytes, wirePackets, inferenceLoops, failureMaskedLoops, toolCallHops uint64) {
 	if m == nil {
 		return
 	}
+	m.frameMu.RLock()
 	var retries uint64
 	if ingressBytes > 0 {
-		_, r := m.ingestedBytes.casAdd(ingressBytes)
+		_, r, _ := m.ingestedBytes.casAddSafe(ingressBytes)
 		retries += r
 	}
 	if egressBytes > 0 {
-		_, r := m.egressBytes.casAdd(egressBytes)
+		_, r, _ := m.egressBytes.casAddSafe(egressBytes)
 		retries += r
 	}
 	if wirePackets > 0 {
-		_, r := m.wirePackets.casAdd(wirePackets)
+		_, r, _ := m.wirePackets.casAddSafe(wirePackets)
 		retries += r
 	}
 	if inferenceLoops > 0 {
-		_, r := m.inferenceLoops.casAdd(inferenceLoops)
+		_, r, _ := m.inferenceLoops.casAddSafe(inferenceLoops)
 		retries += r
 	}
 	if failureMaskedLoops > 0 {
-		_, r := m.failureMaskedLoops.casAdd(failureMaskedLoops)
+		_, r, ok := m.failureMaskedLoops.casAddSafe(failureMaskedLoops)
 		retries += r
+		if ok {
+			_, r2, _ := m.quotaReservedTotal.casAddSafe(failureMaskedLoops)
+			retries += r2
+		}
 	}
 	if toolCallHops > 0 {
-		_, r := m.toolCallHops.casAdd(toolCallHops)
+		_, r, _ := m.toolCallHops.casAddSafe(toolCallHops)
 		retries += r
 	}
+	m.frameMu.RUnlock()
 	if retries > 0 {
-		m.casContentionTries.casAdd(retries)
+		m.casContentionTries.casAddSafe(retries)
 	}
 }
 
-// RegisterTenant ensures a tenant counter entry exists so subsequent hot-path recording allocates zero bytes.
-func (m *Meter) RegisterTenant(tenantID string) *TenantCounters {
+func (m *Meter) commitReservedWireHotPath(ingressBytes, egressBytes, wirePackets, inferenceLoops, reservedMaskedToCommit, toolCallHops uint64) {
+	if m == nil {
+		return
+	}
+	m.frameMu.RLock()
+	var retries uint64
+	if ingressBytes > 0 {
+		_, r, _ := m.ingestedBytes.casAddSafe(ingressBytes)
+		retries += r
+	}
+	if egressBytes > 0 {
+		_, r, _ := m.egressBytes.casAddSafe(egressBytes)
+		retries += r
+	}
+	if wirePackets > 0 {
+		_, r, _ := m.wirePackets.casAddSafe(wirePackets)
+		retries += r
+	}
+	if inferenceLoops > 0 {
+		_, r, _ := m.inferenceLoops.casAddSafe(inferenceLoops)
+		retries += r
+	}
+	if reservedMaskedToCommit > 0 {
+		_, r, _ := m.failureMaskedLoops.casAddSafe(reservedMaskedToCommit)
+		retries += r
+	}
+	if toolCallHops > 0 {
+		_, r, _ := m.toolCallHops.casAddSafe(toolCallHops)
+		retries += r
+	}
+	m.frameMu.RUnlock()
+	if retries > 0 {
+		m.casContentionTries.casAddSafe(retries)
+	}
+}
+
+// NormalizeTenantID validates and normalizes caller/auth-supplied tenant identifiers
+// to prevent cardinality abuse and CSV spreadsheet formula injection.
+func NormalizeTenantID(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "default-workspace", true
+	}
+	if len(trimmed) > 64 {
+		return "", false
+	}
+	first := trimmed[0]
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '.' {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum || ch == '.' || ch == '_' || ch == ':' || ch == '-' {
+			continue
+		}
+		return "", false
+	}
+	return trimmed, true
+}
+
+func (m *Meter) pruneIdleTenantsLocked(nowNano int64) {
+	cutoff := nowNano - int64(tenantEvictionIdleWindow)
+	for id, tc := range m.tenants {
+		if id == "default-workspace" {
+			continue
+		}
+		last := tc.lastActivityUnix.Load()
+		if last > 0 && last < cutoff {
+			delete(m.tenants, id)
+		}
+	}
+}
+
+// RegisterTenantBounded ensures a tenant entry exists without exceeding MaxTrackedTenants.
+// If at capacity and no idle entry can be evicted, it returns ("default-workspace", false).
+func (m *Meter) RegisterTenantBounded(tenantID string) (*TenantCounters, bool) {
 	if tenantID == "" {
 		tenantID = "default-workspace"
 	}
@@ -247,16 +387,36 @@ func (m *Meter) RegisterTenant(tenantID string) *TenantCounters {
 	entry, ok := m.tenants[tenantID]
 	m.tenantMu.RUnlock()
 	if ok {
-		return entry
+		return entry, true
 	}
 
+	nowNano := time.Now().UTC().UnixNano()
 	m.tenantMu.Lock()
 	defer m.tenantMu.Unlock()
 	if existing, found := m.tenants[tenantID]; found {
-		return existing
+		return existing, true
+	}
+	if len(m.tenants) >= MaxTrackedTenants && tenantID != "default-workspace" {
+		m.pruneIdleTenantsLocked(nowNano)
+	}
+	if len(m.tenants) >= MaxTrackedTenants && tenantID != "default-workspace" {
+		fallback, ok := m.tenants["default-workspace"]
+		if !ok {
+			fallback = &TenantCounters{tenantID: "default-workspace"}
+			fallback.lastActivityUnix.Store(nowNano)
+			m.tenants["default-workspace"] = fallback
+		}
+		return fallback, false
 	}
 	entry = &TenantCounters{tenantID: tenantID}
+	entry.lastActivityUnix.Store(nowNano)
 	m.tenants[tenantID] = entry
+	return entry, true
+}
+
+// RegisterTenant ensures a tenant counter entry exists within the bounded tenant map.
+func (m *Meter) RegisterTenant(tenantID string) *TenantCounters {
+	entry, _ := m.RegisterTenantBounded(tenantID)
 	return entry
 }
 
@@ -267,28 +427,43 @@ func (m *Meter) ObserveTenantTraffic(tenantID string, ingressBytes, egressBytes,
 		return
 	}
 	m.ObserveWireHotPath(ingressBytes, egressBytes, wirePackets, inferenceLoops, failureMaskedLoops, toolCallHops)
+	m.recordTenantOnly(tenantID, ingressBytes, egressBytes, wirePackets, inferenceLoops, failureMaskedLoops, toolCallHops)
+}
 
+// CommitReservedTenantTraffic commits previously reserved failure-masked loops along with byte/hop metrics.
+func (m *Meter) CommitReservedTenantTraffic(tenantID string, ingressBytes, egressBytes, wirePackets, inferenceLoops, reservedMaskedToCommit, toolCallHops uint64) {
+	if m == nil {
+		return
+	}
+	m.commitReservedWireHotPath(ingressBytes, egressBytes, wirePackets, inferenceLoops, reservedMaskedToCommit, toolCallHops)
+	m.recordTenantOnly(tenantID, ingressBytes, egressBytes, wirePackets, inferenceLoops, reservedMaskedToCommit, toolCallHops)
+}
+
+func (m *Meter) recordTenantOnly(tenantID string, ingressBytes, egressBytes, wirePackets, inferenceLoops, failureMaskedLoops, toolCallHops uint64) {
 	if tenantID == "" {
 		return
 	}
 	entry := m.RegisterTenant(tenantID)
+	if entry == nil {
+		return
+	}
 	if ingressBytes > 0 {
-		entry.ingestedBytes.casAdd(ingressBytes)
+		entry.ingestedBytes.casAddSafe(ingressBytes)
 	}
 	if egressBytes > 0 {
-		entry.egressBytes.casAdd(egressBytes)
+		entry.egressBytes.casAddSafe(egressBytes)
 	}
 	if wirePackets > 0 {
-		entry.wirePackets.casAdd(wirePackets)
+		entry.wirePackets.casAddSafe(wirePackets)
 	}
 	if inferenceLoops > 0 {
-		entry.inferenceLoops.casAdd(inferenceLoops)
+		entry.inferenceLoops.casAddSafe(inferenceLoops)
 	}
 	if failureMaskedLoops > 0 {
-		entry.failureMaskedLoops.casAdd(failureMaskedLoops)
+		entry.failureMaskedLoops.casAddSafe(failureMaskedLoops)
 	}
 	if toolCallHops > 0 {
-		entry.toolCallHops.casAdd(toolCallHops)
+		entry.toolCallHops.casAddSafe(toolCallHops)
 	}
 	entry.lastActivityUnix.Store(time.Now().UTC().UnixNano())
 }
@@ -302,31 +477,40 @@ func RecordTenantCounters(entry *TenantCounters, m *Meter, ingressBytes, egressB
 		return
 	}
 	if ingressBytes > 0 {
-		entry.ingestedBytes.casAdd(ingressBytes)
+		entry.ingestedBytes.casAddSafe(ingressBytes)
 	}
 	if egressBytes > 0 {
-		entry.egressBytes.casAdd(egressBytes)
+		entry.egressBytes.casAddSafe(egressBytes)
 	}
 	if wirePackets > 0 {
-		entry.wirePackets.casAdd(wirePackets)
+		entry.wirePackets.casAddSafe(wirePackets)
 	}
 	if inferenceLoops > 0 {
-		entry.inferenceLoops.casAdd(inferenceLoops)
+		entry.inferenceLoops.casAddSafe(inferenceLoops)
 	}
 	if failureMaskedLoops > 0 {
-		entry.failureMaskedLoops.casAdd(failureMaskedLoops)
+		entry.failureMaskedLoops.casAddSafe(failureMaskedLoops)
 	}
 	if toolCallHops > 0 {
-		entry.toolCallHops.casAdd(toolCallHops)
+		entry.toolCallHops.casAddSafe(toolCallHops)
 	}
+	entry.lastActivityUnix.Store(time.Now().UTC().UnixNano())
 }
 
-// PublishAggregateFrame performs a lock-free CAS swap on the aggregate pointer frame so
-// readers observe a coherent point-in-time snapshot of the Layer 4 counters.
+// PublishAggregateFrame coordinates a coherent point-in-time snapshot of all Layer 4 counters.
 func (m *Meter) PublishAggregateFrame(now time.Time) AggregateFrame {
 	if m == nil {
 		return AggregateFrame{}
 	}
+	m.frameMu.Lock()
+	ingested := m.ingestedBytes.load()
+	egress := m.egressBytes.load()
+	packets := m.wirePackets.load()
+	loops := m.inferenceLoops.load()
+	masked := m.failureMaskedLoops.load()
+	hops := m.toolCallHops.load()
+	m.frameMu.Unlock()
+
 	for {
 		cur := m.frame.Load()
 		var seq uint64
@@ -335,36 +519,89 @@ func (m *Meter) PublishAggregateFrame(now time.Time) AggregateFrame {
 		}
 		next := &AggregateFrame{
 			Sequence:           seq,
-			IngestedBytes:      m.ingestedBytes.load(),
-			EgressBytes:        m.egressBytes.load(),
-			WirePackets:        m.wirePackets.load(),
-			InferenceLoops:     m.inferenceLoops.load(),
-			FailureMaskedLoops: m.failureMaskedLoops.load(),
-			ToolCallHops:       m.toolCallHops.load(),
+			IngestedBytes:      ingested,
+			EgressBytes:        egress,
+			WirePackets:        packets,
+			InferenceLoops:     loops,
+			FailureMaskedLoops: masked,
+			ToolCallHops:       hops,
 			ObservedAt:         now.UTC(),
 		}
 		if m.frame.CompareAndSwap(cur, next) {
-			m.casPointerSwaps.casAdd(1)
+			m.casPointerSwaps.casAddSafe(1)
 			return *next
 		}
-		m.casContentionTries.casAdd(1)
+		m.casContentionTries.casAddSafe(1)
 	}
 }
 
-// AllowTraffic checks lock-free policy quota boundaries before executing user-space work.
+// AllowTraffic checks lock-free policy quota boundaries with overflow protection without reserving quota.
 func (m *Meter) AllowTraffic(proposedLoops uint64) (allowed bool, current uint64, limit uint64) {
 	if m == nil {
 		return true, 0, 0
 	}
+	if m.license != nil {
+		m.license.StatusAt(time.Now().UTC(), m)
+	}
 	p := m.Policy()
-	cur := m.failureMaskedLoops.load()
-	if !p.HardCapEnabled || p.QuotaLimitLoops == 0 {
+	cur := m.quotaReservedTotal.load()
+	if committed := m.failureMaskedLoops.load(); committed > cur {
+		cur = committed
+	}
+	if proposedLoops > MaxDeltaPerOp || proposedLoops > math.MaxUint64-cur {
+		return false, cur, p.QuotaLimitLoops
+	}
+	if !p.HardCapEnabled {
 		return true, cur, p.QuotaLimitLoops
 	}
-	if cur+proposedLoops > p.QuotaLimitLoops {
+	if cur > p.QuotaLimitLoops || proposedLoops > p.QuotaLimitLoops-cur {
 		return false, cur, p.QuotaLimitLoops
 	}
 	return true, cur, p.QuotaLimitLoops
+}
+
+// ReserveTraffic atomically checks hard-cap quota and reserves proposedLoops before work executes.
+// Callers must commit realized loops via CommitReservedTenantTraffic and/or ReleaseReservedTraffic for unused headroom.
+func (m *Meter) ReserveTraffic(proposedLoops uint64) (allowed bool, current uint64, limit uint64) {
+	if m == nil {
+		return true, 0, 0
+	}
+	if m.license != nil {
+		m.license.StatusAt(time.Now().UTC(), m)
+	}
+	p := m.Policy()
+	if proposedLoops > MaxDeltaPerOp {
+		return false, m.quotaReservedTotal.load(), p.QuotaLimitLoops
+	}
+	for {
+		cur := m.quotaReservedTotal.load()
+		if proposedLoops > math.MaxUint64-cur {
+			return false, cur, p.QuotaLimitLoops
+		}
+		if p.HardCapEnabled {
+			if cur > p.QuotaLimitLoops || proposedLoops > p.QuotaLimitLoops-cur {
+				return false, cur, p.QuotaLimitLoops
+			}
+		}
+		if proposedLoops == 0 {
+			return true, cur, p.QuotaLimitLoops
+		}
+		if m.quotaReservedTotal.value.CompareAndSwap(cur, cur+proposedLoops) {
+			return true, cur + proposedLoops, p.QuotaLimitLoops
+		}
+		m.casContentionTries.casAddSafe(1)
+	}
+}
+
+// ReleaseReservedTraffic returns unused pre-reserved loop headroom back to the pool atomically.
+func (m *Meter) ReleaseReservedTraffic(unusedLoops uint64) {
+	if m == nil || unusedLoops == 0 {
+		return
+	}
+	_, retries := m.quotaReservedTotal.casSubSafe(unusedLoops)
+	if retries > 0 {
+		m.casContentionTries.casAddSafe(retries)
+	}
 }
 
 // License returns the cryptographic license verifier attached to this meter.

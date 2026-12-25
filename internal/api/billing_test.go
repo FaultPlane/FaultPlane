@@ -17,8 +17,31 @@ import (
 )
 
 func TestBillingHandlersEndToEnd(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stripeSecret := "whsec_api_handler_test_2026"
-	meter := billing.NewMeter(stripeSecret)
+	meter := billing.NewMeterWithConfig(billing.MeterConfig{
+		StripeWebhookSecret: stripeSecret,
+		LicensePublicKeyHex: hex.EncodeToString(pub),
+	})
+
+	// 0. Formula-injection tenant_id must be rejected at ingestion
+	badTenantReq := httptest.NewRequest(http.MethodPost, "/api/billing/ingest", strings.NewReader(`{"tenant_id":"=HYPERLINK(\"http://evil\")","failure_masked_loops":1}`))
+	badTenantRec := httptest.NewRecorder()
+	BillingMeterEventHandler(meter).ServeHTTP(badTenantRec, badTenantReq)
+	if badTenantRec.Code != http.StatusBadRequest {
+		t.Fatalf("formula tenant_id status = %d, want 400", badTenantRec.Code)
+	}
+
+	// Oversized uint64 delta must be rejected before reservation
+	overflowReq := httptest.NewRequest(http.MethodPost, "/api/billing/ingest", strings.NewReader(`{"tenant_id":"acme-corp","failure_masked_loops":18446744073709551615}`))
+	overflowRec := httptest.NewRecorder()
+	BillingMeterEventHandler(meter).ServeHTTP(overflowRec, overflowReq)
+	if overflowRec.Code != http.StatusBadRequest {
+		t.Fatalf("overflow delta status = %d, want 400", overflowRec.Code)
+	}
 
 	// 1. Ingest failure-masked loops & verify rate calculation
 	ingestBody := []byte(`{"tenant_id":"acme-corp","ingress_bytes":4096,"egress_bytes":8192,"wire_packets":4,"inference_loops":15000,"failure_masked_loops":12000,"tool_call_hops":36000}`)
@@ -58,7 +81,7 @@ func TestBillingHandlersEndToEnd(t *testing.T) {
 		t.Fatalf("expected text/csv Content-Type, got %q", csvRec.Header().Get("Content-Type"))
 	}
 	if !strings.Contains(csvRec.Body.String(), "TENANT,acme-corp") {
-		t.Fatalf("expected TENANT,acme-corp row in CSV export")
+		t.Fatalf("expected TENANT,acme-corp row in CSV export:\n%s", csvRec.Body.String())
 	}
 
 	// 4. Enforce hard quota cap below current usage -> subsequent ingest returns 429
@@ -77,11 +100,7 @@ func TestBillingHandlersEndToEnd(t *testing.T) {
 		t.Fatalf("expected HTTP 429 under hard quota enforcement, got %d", blockedRec.Code)
 	}
 
-	// 5. Verify signed Ed25519 hardware license
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// 5. Reject legacy request-supplied public_key_hex AND verify signed Ed25519 hardware license against server key
 	claims := billing.LicenseClaims{
 		LicenseID:           "LIC-API-01",
 		TenantID:            "acme-corp",
@@ -93,10 +112,22 @@ func TestBillingHandlersEndToEnd(t *testing.T) {
 		HardwareFingerprint: meter.License().HardwareFingerprint(),
 	}
 	sig := ed25519.Sign(priv, billing.CanonicalLicenseMessage(claims))
+
+	legacyPayload, _ := json.Marshal(map[string]interface{}{
+		"claims":         claims,
+		"signature_hex":  hex.EncodeToString(sig),
+		"public_key_hex": hex.EncodeToString(pub),
+	})
+	legacyReq := httptest.NewRequest(http.MethodPost, "/api/billing/license/verify", bytes.NewReader(legacyPayload))
+	legacyRec := httptest.NewRecorder()
+	BillingLicenseVerifyHandler(meter).ServeHTTP(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected unknown public_key_hex field to be rejected with 400, got %d", legacyRec.Code)
+	}
+
 	licPayload, _ := json.Marshal(licenseVerifyRequest{
 		Claims:       claims,
 		SignatureHex: hex.EncodeToString(sig),
-		PublicKeyHex: hex.EncodeToString(pub),
 	})
 	licReq := httptest.NewRequest(http.MethodPost, "/api/billing/license/verify", bytes.NewReader(licPayload))
 	licRec := httptest.NewRecorder()

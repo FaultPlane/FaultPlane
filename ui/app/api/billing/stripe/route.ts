@@ -1,7 +1,14 @@
 import { NextResponse } from "next/server";
-import { authorizeBillingBridge, BILLING_FETCH_TIMEOUT_MS } from "@/lib/billingServer";
+import {
+  authorizeBillingBridge,
+  BILLING_FETCH_TIMEOUT_MS,
+  buildDaemonHeaders,
+  readBodyTextWithLimit,
+} from "@/lib/billingServer";
 
 export const dynamic = "force-dynamic";
+
+const MAX_STRIPE_WEBHOOK_BYTES = 1024 * 1024;
 
 export async function POST(request: Request) {
   const auth = await authorizeBillingBridge(request);
@@ -15,7 +22,8 @@ export async function POST(request: Request) {
   }
 
   const sig = request.headers.get("stripe-signature") ?? "";
-  const rawBody = await request.text();
+  const bodyResult = await readBodyTextWithLimit(request, MAX_STRIPE_WEBHOOK_BYTES);
+  if (!bodyResult.ok) return bodyResult.response;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), BILLING_FETCH_TIMEOUT_MS);
@@ -26,11 +34,11 @@ export async function POST(request: Request) {
       cache: "no-store",
       redirect: "error",
       signal: controller.signal,
-      headers: {
+      headers: buildDaemonHeaders({
         "Content-Type": "application/json",
         ...(sig ? { "Stripe-Signature": sig } : {}),
-      },
-      body: rawBody,
+      }),
+      body: bodyResult.text,
     });
 
     const data = await response.json().catch(() => null);

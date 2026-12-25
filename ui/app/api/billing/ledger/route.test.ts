@@ -9,11 +9,14 @@ vi.mock("@/lib/auth/requireAuth", () => ({
 }));
 
 import { GET } from "./route";
+import { POST as postAction } from "../action/route";
+import { POST as postStripe } from "../stripe/route";
 
-describe("billing ledger BFF route", () => {
+describe("billing BFF routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("FAULTPLANE_DAEMON_URL", "");
   });
 
   afterEach(() => {
@@ -57,17 +60,30 @@ describe("billing ledger BFF route", () => {
     await expect(res.text()).resolves.toContain("SUMMARY,FP-BILL-1");
   });
 
-  it("enforces authentication outside localhost development", async () => {
+  it("enforces authentication when Supabase auth is configured or proxy headers spoof localhost", async () => {
     mocks.requireApiUser.mockResolvedValue({
       authenticated: false,
       response: Response.json({ error: "Unauthorized" }, { status: 401 }),
     });
 
-    const res = await GET(new Request("https://faultplane.vercel.app/api/billing/ledger", {
+    const remoteRes = await GET(new Request("https://faultplane.vercel.app/api/billing/ledger", {
       headers: { host: "faultplane.vercel.app" },
     }));
+    expect(remoteRes.status).toBe(401);
 
-    expect(res.status).toBe(401);
+    const forwardedSpoofRes = await GET(new Request("http://localhost:3000/api/billing/ledger", {
+      headers: { host: "localhost:3000", "x-forwarded-for": "203.0.113.99" },
+    }));
+    expect(forwardedSpoofRes.status).toBe(401);
+
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_URL", "https://example.supabase.co");
+    vi.stubEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", "anon-key-test");
+    vi.stubEnv("AUTH_COOKIE_ENCRYPTION_KEY", "a".repeat(64));
+
+    const devConfiguredAuthRes = await GET(new Request("http://localhost:3000/api/billing/ledger", {
+      headers: { host: "localhost:3000" },
+    }));
+    expect(devConfiguredAuthRes.status).toBe(401);
   });
 
   it("reports offline cleanly when remote daemon URL is unset for authenticated user", async () => {
@@ -79,5 +95,28 @@ describe("billing ledger BFF route", () => {
 
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toMatchObject({ connected: false, ledger: null });
+  });
+
+  it("rejects missing quota payload and oversized bodies in billing action and stripe bridges", async () => {
+    const missingQuota = await postAction(new Request("http://localhost:3000/api/billing/action", {
+      method: "POST",
+      headers: { host: "localhost:3000", "content-type": "application/json" },
+      body: JSON.stringify({ action: "quota" }),
+    }));
+    expect(missingQuota.status).toBe(400);
+
+    const oversizedAction = await postAction(new Request("http://localhost:3000/api/billing/action", {
+      method: "POST",
+      headers: { host: "localhost:3000", "content-type": "application/json" },
+      body: "x".repeat(70 * 1024),
+    }));
+    expect(oversizedAction.status).toBe(413);
+
+    const oversizedStripe = await postStripe(new Request("http://localhost:3000/api/billing/stripe", {
+      method: "POST",
+      headers: { host: "localhost:3000", "content-type": "application/json" },
+      body: "y".repeat(1024 * 1024 + 32),
+    }));
+    expect(oversizedStripe.status).toBe(413);
   });
 });

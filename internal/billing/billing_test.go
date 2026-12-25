@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -124,15 +125,39 @@ func TestMeterConcurrentCASAggregation(t *testing.T) {
 }
 
 func TestVerifySignedLicenseEd25519(t *testing.T) {
-	meter := NewMeter("")
-	verifier := meter.License()
-	if status := verifier.Status(); status.Verified || status.Status != "UNPROVISIONED_FREE_CORE" {
-		t.Fatalf("expected unprovisioned initial status, got %+v", status)
-	}
-
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	untrustedPub, untrustedPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = untrustedPub
+
+	// Unconfigured verifier fails closed even on validly self-signed claims
+	unconfiguredMeter := NewMeter("")
+	selfSignedClaims := LicenseClaims{
+		LicenseID:           "LIC-SELF-01",
+		TenantID:            "org-attacker",
+		Organization:        "Attacker Inc",
+		PlanTier:            "FaultPlane Enterprise Metered",
+		QuotaLoops:          99999999,
+		ExpiresAt:           time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+		HardwareFingerprint: unconfiguredMeter.License().HardwareFingerprint(),
+	}
+	selfSig := ed25519.Sign(untrustedPriv, CanonicalLicenseMessage(selfSignedClaims))
+	if _, err := unconfiguredMeter.License().Verify(selfSignedClaims, hex.EncodeToString(selfSig), time.Now().UTC(), unconfiguredMeter); err != ErrLicenseIssuerUnconfigured {
+		t.Fatalf("expected ErrLicenseIssuerUnconfigured when issuer key unset, got %v", err)
+	}
+
+	// Pinned server issuer public key
+	meter := NewMeterWithConfig(MeterConfig{
+		LicensePublicKeyHex: hex.EncodeToString(pub),
+	})
+	verifier := meter.License()
+	if status := verifier.Status(); status.Verified || !status.IssuerKeyConfigured || status.Status != "UNPROVISIONED_FREE_CORE" {
+		t.Fatalf("expected unprovisioned initial status with configured issuer, got %+v", status)
 	}
 
 	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
@@ -143,7 +168,7 @@ func TestVerifySignedLicenseEd25519(t *testing.T) {
 		PlanTier:            "FaultPlane Enterprise Metered",
 		QuotaLoops:          5000000,
 		IssuedAt:            now.Add(-time.Hour).Format(time.RFC3339),
-		ExpiresAt:           now.Add(24 * time.Hour).Format(time.RFC3339),
+		ExpiresAt:           now.Add(2 * time.Hour).Format(time.RFC3339),
 		HardwareFingerprint: verifier.HardwareFingerprint(),
 	}
 	sig := ed25519.Sign(priv, CanonicalLicenseMessage(claims))
@@ -151,7 +176,6 @@ func TestVerifySignedLicenseEd25519(t *testing.T) {
 	status, err := verifier.Verify(
 		claims,
 		hex.EncodeToString(sig),
-		hex.EncodeToString(pub),
 		now,
 		meter,
 	)
@@ -165,19 +189,32 @@ func TestVerifySignedLicenseEd25519(t *testing.T) {
 		t.Fatalf("meter quota not updated from license: got %d, want 5000000", got)
 	}
 
-	// Tampered quota fails signature check
-	tampered := claims
-	tampered.QuotaLoops = 999999999
-	_, err = verifier.Verify(tampered, hex.EncodeToString(sig), hex.EncodeToString(pub), now, meter)
-	if err != ErrLicenseSignature {
-		t.Fatalf("expected ErrLicenseSignature on tampered claims, got %v", err)
+	// Claims signed by a non-pinned key must fail and downgrade enterprise entitlement
+	wrongKeySig := ed25519.Sign(untrustedPriv, CanonicalLicenseMessage(claims))
+	if _, err := verifier.Verify(claims, hex.EncodeToString(wrongKeySig), now, meter); err != ErrLicenseSignature {
+		t.Fatalf("expected ErrLicenseSignature for untrusted key, got %v", err)
+	}
+	if got := meter.Policy().QuotaLimitLoops; got != DefaultEnterpriseQuotaLoops {
+		t.Fatalf("expected failed verification to revoke elevated license quota, got %d", got)
 	}
 
-	// Expired license fails
+	// Re-activate valid license, then verify runtime expiration downgrades policy automatically
+	if _, err := verifier.Verify(claims, hex.EncodeToString(sig), now, meter); err != nil {
+		t.Fatalf("re-verify failed: %v", err)
+	}
+	expiredStatus := verifier.StatusAt(now.Add(3*time.Hour), meter)
+	if expiredStatus.Verified || expiredStatus.Status != "EXPIRED" {
+		t.Fatalf("expected license to expire at +3h, got %+v", expiredStatus)
+	}
+	if got := meter.Policy().QuotaLimitLoops; got != DefaultEnterpriseQuotaLoops {
+		t.Fatalf("expected expired license to downgrade meter quota to %d, got %d", DefaultEnterpriseQuotaLoops, got)
+	}
+
+	// Expired license cannot activate directly
 	expired := claims
 	expired.ExpiresAt = now.Add(-time.Minute).Format(time.RFC3339)
 	expSig := ed25519.Sign(priv, CanonicalLicenseMessage(expired))
-	_, err = verifier.Verify(expired, hex.EncodeToString(expSig), hex.EncodeToString(pub), now, meter)
+	_, err = verifier.Verify(expired, hex.EncodeToString(expSig), now, meter)
 	if err != ErrLicenseExpired {
 		t.Fatalf("expected ErrLicenseExpired, got %v", err)
 	}
@@ -186,9 +223,57 @@ func TestVerifySignedLicenseEd25519(t *testing.T) {
 	mismatch := claims
 	mismatch.HardwareFingerprint = "00000000000000000000000000000000"
 	misSig := ed25519.Sign(priv, CanonicalLicenseMessage(mismatch))
-	_, err = verifier.Verify(mismatch, hex.EncodeToString(misSig), hex.EncodeToString(pub), now, meter)
+	_, err = verifier.Verify(mismatch, hex.EncodeToString(misSig), now, meter)
 	if err != ErrLicenseHardware {
 		t.Fatalf("expected ErrLicenseHardware, got %v", err)
+	}
+}
+
+func TestAtomicReservationOverflowAndTenantBounds(t *testing.T) {
+	meter := NewMeter("")
+	entry := meter.RegisterTenant("hot-tenant")
+	RecordTenantCounters(entry, meter, 512, 1024, 1, 1, 1, 2)
+	ledgerBefore := BuildLedger(meter, time.Now().UTC())
+	if len(ledgerBefore.Tenants) != 1 || ledgerBefore.Tenants[0].LastActivityAt.IsZero() {
+		t.Fatalf("expected RecordTenantCounters to record LastActivityAt, got %+v", ledgerBefore.Tenants)
+	}
+
+	// Overflow protection on uint64 wrap
+	if allowed, _, _ := meter.ReserveTraffic(math.MaxUint64); allowed {
+		t.Fatalf("expected MaxUint64 reservation to be rejected")
+	}
+
+	// Hard cap concurrent reservation must never overshoot limit
+	meter.UpdatePolicy(10, true, "Shield™ Pro Metered")
+	var admitted atomic.Uint64
+	var wg sync.WaitGroup
+	for g := 0; g < 32; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, _, _ := meter.ReserveTraffic(1); ok {
+				admitted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := admitted.Load(); got != 9 {
+		t.Fatalf("admitted = %d, want 9 (1 already committed + 9 = 10 hard limit)", got)
+	}
+
+	// Release 2 unused reservations -> 2 more slots become available
+	meter.ReleaseReservedTraffic(2)
+	if ok, _, _ := meter.ReserveTraffic(2); !ok {
+		t.Fatalf("expected released reservations to reopen quota")
+	}
+
+	// Tenant cardinality cap bounds total tracked map keys
+	for i := 0; i < MaxTrackedTenants+50; i++ {
+		meter.ObserveTenantTraffic("tenant-"+strings.Repeat("x", i%5+1)+string(rune('a'+i%26))+time.Unix(int64(i), 0).Format("0405"), 10, 10, 1, 1, 0, 1)
+	}
+	snap := meter.snapshotTenants(MeteredRateUSDPer1kLoops)
+	if len(snap) > MaxTrackedTenants+1 {
+		t.Fatalf("tenant map exceeded bounded capacity: got %d > %d", len(snap), MaxTrackedTenants+1)
 	}
 }
 
@@ -256,14 +341,46 @@ func TestStripeWebhookHMACVerificationAndReconciliation(t *testing.T) {
 }
 
 func TestLedgerCSVExportAndDigest(t *testing.T) {
-	meter := NewMeter("whsec_live_example")
+	secret := "whsec_live_example"
+	meter := NewMeter(secret)
 	meter.ObserveTenantTraffic("tenant-finance", 2048, 4096, 4, 2000, 1000, 5000)
 
-	ledger := BuildLedger(meter, time.Now())
+	// SetupIntent and JPY webhooks must neither misreport subscription active nor scale JPY by 100 into USD
+	now := time.Now().UTC()
+	setupPayload := []byte(`{"id":"evt_setup_1","type":"setup_intent.succeeded","livemode":false,"data":{"object":{"id":"seti_1","customer":"cus_fin"}}}`)
+	setupSig := ComputeStripeSignature(setupPayload, secret, now)
+	if _, err := meter.Stripe().ProcessWebhook(setupPayload, setupSig, "", now, meter); err != nil {
+		t.Fatalf("setup_intent failed: %v", err)
+	}
+	jpyPayload := []byte(`{"id":"evt_jpy_1","type":"invoice.payment_succeeded","livemode":false,"data":{"object":{"id":"in_1","customer":"cus_fin","subscription":"sub_fin_1","amount_paid":5000,"currency":"jpy"}}}`)
+	jpySig := ComputeStripeSignature(jpyPayload, secret, now)
+	rec, err := meter.Stripe().ProcessWebhook(jpyPayload, jpySig, "", now, meter)
+	if err != nil {
+		t.Fatalf("jpy invoice failed: %v", err)
+	}
+	if rec.NativeAmount != 5000 || rec.AmountUSD != 0 || rec.Currency != "JPY" {
+		t.Fatalf("expected JPY 5000 with AmountUSD=0, got %+v", rec)
+	}
+
+	ledger := BuildLedger(meter, now)
 	if len(ledger.LedgerDigestSHA256) != 64 {
 		t.Fatalf("expected 64-char SHA256 digest, got %q", ledger.LedgerDigestSHA256)
 	}
 
+	// Mutating any tenant/stripe field must invalidate the complete ledger digest
+	tamperedLedger := ledger
+	tamperedLedger.Tenants = append([]TenantLedgerEntry{}, ledger.Tenants...)
+	tamperedLedger.Tenants[0].FailureMaskedLoops++
+	recomputed, err := ComputeLedgerDigestSHA256(tamperedLedger)
+	if err != nil || recomputed == ledger.LedgerDigestSHA256 {
+		t.Fatalf("expected full ledger digest to change when tenant row is tampered")
+	}
+
+	// Spreadsheet formula prefix neutralization in CSV export
+	ledger.Tenants = append(ledger.Tenants, TenantLedgerEntry{
+		TenantID:           "=CMD('calc')",
+		FailureMaskedLoops: 10,
+	})
 	csvOut, err := FormatLedgerCSV(ledger)
 	if err != nil {
 		t.Fatalf("FormatLedgerCSV failed: %v", err)
@@ -271,7 +388,23 @@ func TestLedgerCSVExportAndDigest(t *testing.T) {
 	if !strings.Contains(csvOut, "SUMMARY,") || !strings.Contains(csvOut, "TENANT,tenant-finance") {
 		t.Fatalf("CSV output missing summary or tenant rows:\n%s", csvOut)
 	}
+	if !strings.Contains(csvOut, "'=CMD") {
+		t.Fatalf("expected CSV formula prefix neutralization, got:\n%s", csvOut)
+	}
+	if !strings.Contains(csvOut, "STRIPE_WEBHOOK,evt_jpy_1,invoice.payment_succeeded,,0,0,0,0,0,0,,,,5000.00,JPY") {
+		t.Fatalf("expected separated Stripe currency/settlement columns in CSV:\n%s", csvOut)
+	}
 	if !strings.Contains(csvOut, "0.001000") {
 		t.Fatalf("CSV output missing expected $0.001000 gross charge:\n%s", csvOut)
+	}
+
+	// setup_intent without invoice.payment_succeeded(subscription) stays free_core_unmetered
+	setupOnlyMeter := NewMeter(secret)
+	if _, err := setupOnlyMeter.Stripe().ProcessWebhook(setupPayload, setupSig, "", now, setupOnlyMeter); err != nil {
+		t.Fatalf("setup only failed: %v", err)
+	}
+	snap := setupOnlyMeter.Stripe().Snapshot(0, now)
+	if snap.SubscriptionStatus != "free_core_unmetered" || snap.PaymentMethodStatus != "elements_attached_verified" {
+		t.Fatalf("unexpected setup_intent snapshot: %+v", snap)
 	}
 }

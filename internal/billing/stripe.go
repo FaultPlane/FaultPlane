@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ const (
 
 	// StripeMeterEventName identifies FaultPlane failure-masked inference loops in Stripe Billing Meters.
 	StripeMeterEventName = "faultplane_failure_masked_loops"
+
+	stripeDedupeRetention = 24 * time.Hour
+	maxSeenStripeEvents   = 10_000
 )
 
 var (
@@ -33,15 +37,16 @@ var (
 
 // StripeWebhookRecord logs one signature-verified Stripe Elements or metered billing webhook delivery.
 type StripeWebhookRecord struct {
-	EventID    string    `json:"event_id"`
-	EventType  string    `json:"event_type"`
-	CustomerID string    `json:"customer_id,omitempty"`
-	AmountUSD  float64   `json:"amount_usd,omitempty"`
-	Currency   string    `json:"currency,omitempty"`
-	Livemode   bool      `json:"livemode"`
-	Duplicate  bool      `json:"duplicate"`
-	Status     string    `json:"status"`
-	ReceivedAt time.Time `json:"received_at"`
+	EventID      string    `json:"event_id"`
+	EventType    string    `json:"event_type"`
+	CustomerID   string    `json:"customer_id,omitempty"`
+	AmountUSD    float64   `json:"amount_usd,omitempty"`
+	NativeAmount float64   `json:"native_amount,omitempty"`
+	Currency     string    `json:"currency,omitempty"`
+	Livemode     bool      `json:"livemode"`
+	Duplicate    bool      `json:"duplicate"`
+	Status       string    `json:"status"`
+	ReceivedAt   time.Time `json:"received_at"`
 }
 
 // StripeMeterEventPayload models the exact payload structure expected by Stripe Billing Meter Events API.
@@ -73,6 +78,7 @@ type stripeWebhookEnvelope struct {
 		Object struct {
 			ID             string `json:"id"`
 			Customer       string `json:"customer"`
+			Subscription   string `json:"subscription"`
 			Status         string `json:"status"`
 			Currency       string `json:"currency"`
 			Amount         int64  `json:"amount"`
@@ -92,7 +98,7 @@ type StripeWebhookProcessor struct {
 	subscriptionStatus    string
 	lastSettledAmountUSD  float64
 	verifiedWebhooksCount int
-	seenEventIDs          map[string]struct{}
+	seenEventIDs          map[string]time.Time
 	recentWebhooks        []StripeWebhookRecord
 }
 
@@ -102,7 +108,7 @@ func NewStripeWebhookProcessor(webhookSecret string) *StripeWebhookProcessor {
 		webhookSecret:       strings.TrimSpace(webhookSecret),
 		paymentMethodStatus: "unattached",
 		subscriptionStatus:  "free_core_unmetered",
-		seenEventIDs:        make(map[string]struct{}),
+		seenEventIDs:        make(map[string]time.Time),
 		recentWebhooks:      make([]StripeWebhookRecord, 0, 20),
 	}
 }
@@ -226,6 +232,9 @@ func (p *StripeWebhookProcessor) ProcessWebhook(
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	nowUTC := now.UTC()
+	p.pruneSeenEventsLocked(nowUTC)
+
 	if _, seen := p.seenEventIDs[env.ID]; seen {
 		return StripeWebhookRecord{
 			EventID:    env.ID,
@@ -234,48 +243,69 @@ func (p *StripeWebhookProcessor) ProcessWebhook(
 			Livemode:   env.Livemode,
 			Duplicate:  true,
 			Status:     "DUPLICATE_IGNORED",
-			ReceivedAt: now.UTC(),
+			ReceivedAt: nowUTC,
 		}, nil
 	}
-	p.seenEventIDs[env.ID] = struct{}{}
+	p.seenEventIDs[env.ID] = nowUTC
 
 	if env.Data.Object.Customer != "" {
 		p.customerID = env.Data.Object.Customer
 	}
 
-	cents := env.Data.Object.AmountReceived
-	if cents == 0 {
-		cents = env.Data.Object.AmountPaid
+	minorUnits := env.Data.Object.AmountReceived
+	if minorUnits == 0 {
+		minorUnits = env.Data.Object.AmountPaid
 	}
-	if cents == 0 {
-		cents = env.Data.Object.Amount
+	if minorUnits == 0 {
+		minorUnits = env.Data.Object.Amount
 	}
-	amountUSD := float64(cents) / 100.0
-	currency := strings.ToUpper(env.Data.Object.Currency)
+	currency := strings.ToUpper(strings.TrimSpace(env.Data.Object.Currency))
 	if currency == "" {
 		currency = "USD"
+	}
+	nativeAmount := normalizeStripeCurrencyAmount(minorUnits, currency)
+	var amountUSD float64
+	if currency == "USD" {
+		amountUSD = nativeAmount
 	}
 
 	recordStatus := "VERIFIED_PROCESSED"
 	switch env.Type {
 	case "setup_intent.succeeded":
+		// Payment method saved via Stripe Elements only; do not activate subscription tier.
 		p.paymentMethodStatus = "elements_attached_verified"
-		p.subscriptionStatus = "metered_active"
-	case "payment_intent.succeeded", "invoice.payment_succeeded":
+	case "payment_intent.succeeded":
+		// Standalone charge confirms payment method receipt, not an active recurring subscription.
 		p.paymentMethodStatus = "elements_attached_verified"
-		p.subscriptionStatus = "metered_active"
 		if amountUSD > 0 {
 			p.lastSettledAmountUSD = amountUSD
 		}
+	case "invoice.payment_succeeded":
+		p.paymentMethodStatus = "elements_attached_verified"
+		if amountUSD > 0 {
+			p.lastSettledAmountUSD = amountUSD
+		}
+		if strings.TrimSpace(env.Data.Object.Subscription) != "" {
+			p.subscriptionStatus = "metered_active"
+			if meter != nil {
+				cur := meter.Policy()
+				meter.UpdatePolicy(cur.QuotaLimitLoops, cur.HardCapEnabled, "Shield™ Pro Metered")
+			}
+		}
+	case "customer.subscription.created", "customer.subscription.updated":
+		subStatus := strings.ToLower(strings.TrimSpace(env.Data.Object.Status))
+		if subStatus == "" {
+			subStatus = "metered_active"
+		}
+		p.subscriptionStatus = subStatus
 		if meter != nil {
 			cur := meter.Policy()
-			meter.UpdatePolicy(cur.QuotaLimitLoops, cur.HardCapEnabled, "Shield™ Pro Metered")
-		}
-	case "customer.subscription.updated":
-		if env.Data.Object.Status != "" {
-			p.subscriptionStatus = env.Data.Object.Status
-		} else {
-			p.subscriptionStatus = "metered_active"
+			switch subStatus {
+			case "active", "metered_active", "trialing":
+				meter.UpdatePolicy(cur.QuotaLimitLoops, cur.HardCapEnabled, "Shield™ Pro Metered")
+			case "canceled", "unpaid", "incomplete_expired":
+				meter.UpdatePolicy(DefaultFreeIncludedLoops, cur.HardCapEnabled, "FaultPlane Free Core")
+			}
 		}
 	case "customer.subscription.deleted":
 		p.subscriptionStatus = "canceled"
@@ -289,15 +319,16 @@ func (p *StripeWebhookProcessor) ProcessWebhook(
 
 	p.verifiedWebhooksCount++
 	record := StripeWebhookRecord{
-		EventID:    env.ID,
-		EventType:  env.Type,
-		CustomerID: p.customerID,
-		AmountUSD:  amountUSD,
-		Currency:   currency,
-		Livemode:   env.Livemode,
-		Duplicate:  false,
-		Status:     recordStatus,
-		ReceivedAt: now.UTC(),
+		EventID:      env.ID,
+		EventType:    env.Type,
+		CustomerID:   p.customerID,
+		AmountUSD:    amountUSD,
+		NativeAmount: nativeAmount,
+		Currency:     currency,
+		Livemode:     env.Livemode,
+		Duplicate:    false,
+		Status:       recordStatus,
+		ReceivedAt:   nowUTC,
 	}
 
 	p.recentWebhooks = append([]StripeWebhookRecord{record}, p.recentWebhooks...)
@@ -306,6 +337,47 @@ func (p *StripeWebhookProcessor) ProcessWebhook(
 	}
 
 	return record, nil
+}
+
+func (p *StripeWebhookProcessor) pruneSeenEventsLocked(now time.Time) {
+	cutoff := now.Add(-stripeDedupeRetention)
+	for id, seenAt := range p.seenEventIDs {
+		if seenAt.Before(cutoff) {
+			delete(p.seenEventIDs, id)
+		}
+	}
+	if len(p.seenEventIDs) < maxSeenStripeEvents {
+		return
+	}
+	type eventAge struct {
+		id string
+		ts time.Time
+	}
+	entries := make([]eventAge, 0, len(p.seenEventIDs))
+	for id, ts := range p.seenEventIDs {
+		entries = append(entries, eventAge{id: id, ts: ts})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].ts.Before(entries[j].ts)
+	})
+	excess := len(entries) - maxSeenStripeEvents + 1
+	for i := 0; i < excess && i < len(entries); i++ {
+		delete(p.seenEventIDs, entries[i].id)
+	}
+}
+
+func normalizeStripeCurrencyAmount(minorUnits int64, currency string) float64 {
+	if minorUnits == 0 {
+		return 0
+	}
+	switch currency {
+	case "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		return float64(minorUnits)
+	case "BHD", "JOD", "KWD", "OMR", "TND":
+		return float64(minorUnits) / 1000.0
+	default:
+		return float64(minorUnits) / 100.0
+	}
 }
 
 // Snapshot returns Stripe Elements & webhook verification state alongside the next Billing Meter payload.

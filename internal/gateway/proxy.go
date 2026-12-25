@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devloperdevesh/FaultPlane/internal/auth"
 	"github.com/devloperdevesh/FaultPlane/internal/billing"
 )
 
@@ -25,13 +26,18 @@ type chatCompletionsProxy struct {
 	primaryURL string
 	backupURL  string
 	meter      *billing.Meter
+	verifier   auth.TokenVerifier
 }
 
 func newChatCompletionsProxy() http.Handler {
-	return newChatCompletionsProxyWithMeter(nil)
+	return newChatCompletionsProxyWithMeterAndVerifier(nil, nil)
 }
 
 func newChatCompletionsProxyWithMeter(meter *billing.Meter) http.Handler {
+	return newChatCompletionsProxyWithMeterAndVerifier(meter, nil)
+}
+
+func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier auth.TokenVerifier) http.Handler {
 	primaryURL := getProxyEnv(
 		"OLLAMA_BASE_URL",
 		getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
@@ -48,6 +54,7 @@ func newChatCompletionsProxyWithMeter(meter *billing.Meter) http.Handler {
 		primaryURL: strings.TrimRight(primaryURL, "/"),
 		backupURL:  strings.TrimRight(backupURL, "/"),
 		meter:      meter,
+		verifier:   verifier,
 	}
 }
 
@@ -145,19 +152,26 @@ func (p *chatCompletionsProxy) ServeHTTP(
 	}()
 
 	if p.meter != nil {
-		tenantID := strings.TrimSpace(r.Header.Get("X-FaultPlane-Tenant-ID"))
-		if tenantID == "" {
-			tenantID = "default-workspace"
+		tenantID := p.resolveAuthenticatedTenant(r)
+		reqState := meterRequestStateFromContext(r.Context())
+		if reqState != nil {
+			reqState.setTenantID(tenantID)
 		}
+
 		var masked uint64
-		if failedOver && primaryResponse.StatusCode < 500 {
+		if failedOver && primaryResponse.StatusCode >= http.StatusOK && primaryResponse.StatusCode < http.StatusMultipleChoices {
 			masked = 1
 		}
-		var chunkedIngress uint64
-		if r.ContentLength < 0 {
-			chunkedIngress = uint64(len(body))
+
+		if reqState != nil {
+			if masked > 0 {
+				reqState.addCommittedMasked(masked)
+			}
+			// Ingress bytes (including chunked uploads) are captured uniformly by TelemetryMiddlewareWithMeter.
+			p.meter.CommitReservedTenantTraffic(tenantID, 0, 0, 0, 1, masked, 1)
+		} else {
+			p.meter.ObserveTenantTraffic(tenantID, 0, 0, 0, 1, masked, 1)
 		}
-		p.meter.ObserveTenantTraffic(tenantID, chunkedIngress, 0, 0, 1, masked, 1)
 	}
 
 	copyProxyHeaders(w.Header(), primaryResponse.Header)
@@ -167,6 +181,28 @@ func (p *chatCompletionsProxy) ServeHTTP(
 	if err := streamResponse(w, primaryResponse.Body); err != nil {
 		return
 	}
+}
+
+func (p *chatCompletionsProxy) resolveAuthenticatedTenant(r *http.Request) string {
+	if userID, ok := auth.UserIDFromContext(r.Context()); ok {
+		if normalized, valid := billing.NormalizeTenantID("user:" + userID); valid {
+			return normalized
+		}
+	}
+	if p.verifier != nil && p.verifier.Configured() {
+		authValues := r.Header.Values("Authorization")
+		if len(authValues) == 1 {
+			parts := strings.Fields(authValues[0])
+			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && parts[1] != "" {
+				if userID, err := p.verifier.Verify(r.Context(), parts[1]); err == nil && userID != "" {
+					if normalized, valid := billing.NormalizeTenantID("user:" + userID); valid {
+						return normalized
+					}
+				}
+			}
+		}
+	}
+	return "default-workspace"
 }
 
 func (p *chatCompletionsProxy) forward(

@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -17,10 +19,11 @@ import (
 )
 
 var (
-	ErrLicenseExpired   = errors.New("license has expired")
-	ErrLicenseHardware  = errors.New("license hardware fingerprint mismatch")
-	ErrLicenseMalformed = errors.New("malformed license cryptographic encoding")
-	ErrLicenseSignature = errors.New("invalid Ed25519 license signature")
+	ErrLicenseExpired            = errors.New("license has expired")
+	ErrLicenseHardware           = errors.New("license hardware fingerprint mismatch")
+	ErrLicenseMalformed          = errors.New("malformed license cryptographic encoding")
+	ErrLicenseSignature          = errors.New("invalid Ed25519 license signature")
+	ErrLicenseIssuerUnconfigured = errors.New("server-pinned license issuer public key (FAULTPLANE_LICENSE_PUBLIC_KEY) is not configured")
 )
 
 // LicenseClaims describes the signed enterprise license payload verified by HardwareCryptoEngine.
@@ -39,6 +42,8 @@ type LicenseClaims struct {
 type LicenseStatus struct {
 	Verified            bool      `json:"verified"`
 	Status              string    `json:"status"`
+	IssuerKeyConfigured bool      `json:"issuer_key_configured"`
+	PinnedPublicKeyHash string    `json:"pinned_public_key_hash,omitempty"`
 	LicenseID           string    `json:"license_id,omitempty"`
 	TenantID            string    `json:"tenant_id,omitempty"`
 	Organization        string    `json:"organization,omitempty"`
@@ -52,36 +57,100 @@ type LicenseStatus struct {
 	Message             string    `json:"message"`
 }
 
-// LicenseVerifier performs Ed25519 cryptographic license validation backed by pkg/crypto.
+// LicenseVerifier performs Ed25519 cryptographic license validation backed by pkg/crypto
+// against a server-pinned issuer public key.
 type LicenseVerifier struct {
 	engine              *pkgcrypto.HardwareCryptoEngine
+	pinnedPublicKey     ed25519.PublicKey
+	pinnedKeyHash       string
+	issuerConfigured    bool
 	hardwareFingerprint string
+	expiresAtUnixNano   atomic.Int64
 	status              atomic.Pointer[LicenseStatus]
 }
 
-// NewLicenseVerifier initializes a verifier tied to the current runtime hardware fingerprint.
+// NewLicenseVerifier initializes a fail-closed verifier without a configured issuer key.
 func NewLicenseVerifier() *LicenseVerifier {
-	fp := ComputeHardwareFingerprint(runtime.GOOS, runtime.GOARCH)
+	return NewLicenseVerifierWithPublicKey("")
+}
+
+// NewLicenseVerifierWithPublicKey initializes a verifier pinned to a trusted hex-encoded Ed25519 issuer public key.
+func NewLicenseVerifierWithPublicKey(pinnedPublicKeyHex string) *LicenseVerifier {
+	fp := ComputeHardwareFingerprint(CurrentNodeHostID(), runtime.GOOS, runtime.GOARCH)
+	trimmedKey := strings.TrimSpace(pinnedPublicKeyHex)
+	var pinnedKey ed25519.PublicKey
+	var pinnedHash string
+	configured := false
+
+	if decoded, err := hex.DecodeString(trimmedKey); err == nil && len(decoded) == ed25519.PublicKeySize {
+		pinnedKey = ed25519.PublicKey(decoded)
+		sum := sha256.Sum256(pinnedKey)
+		pinnedHash = hex.EncodeToString(sum[:])[:16]
+		configured = true
+	}
+
+	msg := "No signed enterprise license verified on this node; running under Free Core allowance."
+	if !configured && trimmedKey != "" {
+		msg = "Configured FAULTPLANE_LICENSE_PUBLIC_KEY is invalid (expected 64-hex Ed25519 key); license verification disabled."
+	} else if !configured {
+		msg = "Server-pinned FAULTPLANE_LICENSE_PUBLIC_KEY is unset; license activation fails closed on Free Core allowance."
+	}
+
 	v := &LicenseVerifier{
 		engine:              pkgcrypto.NewHardwareCryptoEngine(),
+		pinnedPublicKey:     pinnedKey,
+		pinnedKeyHash:       pinnedHash,
+		issuerConfigured:    configured,
 		hardwareFingerprint: fp,
 	}
 	v.status.Store(&LicenseStatus{
 		Verified:            false,
 		Status:              "UNPROVISIONED_FREE_CORE",
+		IssuerKeyConfigured: configured,
+		PinnedPublicKeyHash: pinnedHash,
 		PlanTier:            "FaultPlane Free Core",
 		QuotaLoops:          DefaultEnterpriseQuotaLoops,
 		CryptoEngine:        "Ed25519 (pkg/crypto.HardwareCryptoEngine)",
 		HardwareFingerprint: fp,
 		VerifiedPackets:     0,
-		Message:             "No signed enterprise license verified on this node; running under Free Core allowance.",
+		Message:             msg,
 	})
 	return v
 }
 
-// ComputeHardwareFingerprint returns a stable 32-hex hardware identity digest for license binding.
-func ComputeHardwareFingerprint(goos, goarch string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("faultplane:%s:%s", goos, goarch)))
+// CurrentNodeHostID resolves a stable host-specific identifier for license hardware binding.
+func CurrentNodeHostID() string {
+	if override := strings.TrimSpace(os.Getenv("FAULTPLANE_NODE_FINGERPRINT_SEED")); override != "" {
+		return "seed:" + override
+	}
+	for _, machineIDPath := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if raw, err := os.ReadFile(machineIDPath); err == nil {
+			if id := strings.TrimSpace(string(raw)); id != "" {
+				return "machine-id:" + id
+			}
+		}
+	}
+	hostname, _ := os.Hostname()
+	hostname = strings.TrimSpace(hostname)
+	var macs []string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 || len(iface.HardwareAddr) == 0 {
+				continue
+			}
+			macs = append(macs, iface.HardwareAddr.String())
+			break
+		}
+	}
+	if hostname != "" || len(macs) > 0 {
+		return fmt.Sprintf("host:%s|mac:%s", hostname, strings.Join(macs, ","))
+	}
+	return fmt.Sprintf("ephemeral-pid:%d", os.Getpid())
+}
+
+// ComputeHardwareFingerprint returns a stable 32-hex host-bound identity digest for license binding.
+func ComputeHardwareFingerprint(hostID, goos, goarch string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("faultplane:%s:%s:%s", strings.TrimSpace(hostID), goos, goarch)))
 	return hex.EncodeToString(sum[:])[:32]
 }
 
@@ -109,12 +178,47 @@ func (v *LicenseVerifier) HardwareFingerprint() string {
 	return v.hardwareFingerprint
 }
 
-// Status returns the current immutable cryptographic verification state.
+// Status returns the current immutable cryptographic verification state evaluated at the current time.
 func (v *LicenseVerifier) Status() LicenseStatus {
+	return v.StatusAt(time.Now().UTC(), nil)
+}
+
+// StatusAt evaluates whether any active license has expired at now, downgrades policy if so,
+// and returns the resulting immutable cryptographic verification state.
+func (v *LicenseVerifier) StatusAt(now time.Time, meter *Meter) LicenseStatus {
 	if v == nil {
 		return LicenseStatus{}
 	}
 	cur := v.status.Load()
+	if cur == nil {
+		return LicenseStatus{}
+	}
+	if cur.Verified {
+		if expUnix := v.expiresAtUnixNano.Load(); expUnix > 0 && now.UTC().UnixNano() >= expUnix {
+			expired := &LicenseStatus{
+				Verified:            false,
+				Status:              "EXPIRED",
+				IssuerKeyConfigured: v.issuerConfigured,
+				PinnedPublicKeyHash: v.pinnedKeyHash,
+				LicenseID:           cur.LicenseID,
+				TenantID:            cur.TenantID,
+				Organization:        cur.Organization,
+				PlanTier:            "FaultPlane Free Core",
+				QuotaLoops:          DefaultEnterpriseQuotaLoops,
+				CryptoEngine:        "Ed25519 (pkg/crypto.HardwareCryptoEngine)",
+				HardwareFingerprint: v.hardwareFingerprint,
+				ExpiresAt:           cur.ExpiresAt,
+				Message:             "Enterprise license has expired; reverted to Free Core allowance.",
+			}
+			if v.status.CompareAndSwap(cur, expired) {
+				v.expiresAtUnixNano.Store(0)
+				if meter != nil {
+					meter.DowngradeToFreeCore()
+				}
+			}
+			cur = v.status.Load()
+		}
+	}
 	if cur == nil {
 		return LicenseStatus{}
 	}
@@ -132,11 +236,11 @@ func atomicLoadPackets(engine *pkgcrypto.HardwareCryptoEngine) uint64 {
 	return atomicAddZero(&engine.TotalVerifiedPackets)
 }
 
-// Verify checks an Ed25519 signature, expiration timestamp, and optional hardware binding.
+// Verify checks an Ed25519 signature strictly against the server-pinned issuer public key,
+// validates expiration and hardware binding, and revokes enterprise quota on failure.
 func (v *LicenseVerifier) Verify(
 	claims LicenseClaims,
 	signatureHex string,
-	publicKeyHex string,
 	now time.Time,
 	meter *Meter,
 ) (LicenseStatus, error) {
@@ -144,45 +248,50 @@ func (v *LicenseVerifier) Verify(
 		return LicenseStatus{}, errors.New("license verifier is nil")
 	}
 
-	pubBytes, err := hex.DecodeString(strings.TrimSpace(publicKeyHex))
-	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		v.recordFailure("INVALID_PUBLIC_KEY", "Public key must be a 32-byte (64-hex) Ed25519 key.", claims)
-		return v.Status(), ErrLicenseMalformed
+	if !v.issuerConfigured || len(v.pinnedPublicKey) != ed25519.PublicKeySize {
+		v.recordFailure(
+			"ISSUER_KEY_UNCONFIGURED",
+			"Server-pinned vendor public key (FAULTPLANE_LICENSE_PUBLIC_KEY) is not configured; failing closed.",
+			claims,
+			meter,
+		)
+		return v.StatusAt(now, nil), ErrLicenseIssuerUnconfigured
 	}
 
 	sigBytes, err := hex.DecodeString(strings.TrimSpace(signatureHex))
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		v.recordFailure("INVALID_SIGNATURE_FORMAT", "Signature must be a 64-byte (128-hex) Ed25519 signature.", claims)
-		return v.Status(), ErrLicenseMalformed
+		v.recordFailure("INVALID_SIGNATURE_FORMAT", "Signature must be a 64-byte (128-hex) Ed25519 signature.", claims, meter)
+		return v.StatusAt(now, nil), ErrLicenseMalformed
 	}
 
 	msg := CanonicalLicenseMessage(claims)
 	if err := v.engine.VerifyLineRateEnvelope(&pkgcrypto.VerifiedEnvelopeResult{
 		Message:   msg,
 		Signature: sigBytes,
-		PublicKey: ed25519.PublicKey(pubBytes),
+		PublicKey: v.pinnedPublicKey,
 	}); err != nil {
-		v.recordFailure("INVALID_SIGNATURE", "Ed25519 signature verification failed in HardwareCryptoEngine.", claims)
-		return v.Status(), ErrLicenseSignature
+		v.recordFailure("INVALID_SIGNATURE", "Ed25519 signature verification failed against server-pinned issuer key.", claims, meter)
+		return v.StatusAt(now, nil), ErrLicenseSignature
 	}
 
+	var expUnixNano int64
 	if claims.ExpiresAt != "" {
 		exp, parseErr := time.Parse(time.RFC3339, claims.ExpiresAt)
 		if parseErr != nil {
-			v.recordFailure("INVALID_EXPIRY", "License expiration timestamp must be valid RFC3339.", claims)
-			return v.Status(), ErrLicenseMalformed
+			v.recordFailure("INVALID_EXPIRY", "License expiration timestamp must be valid RFC3339.", claims, meter)
+			return v.StatusAt(now, nil), ErrLicenseMalformed
 		}
 		if !exp.After(now.UTC()) {
-			v.recordFailure("EXPIRED", "License expired before current verification timestamp.", claims)
-			return v.Status(), ErrLicenseExpired
+			v.recordFailure("EXPIRED", "License expired before current verification timestamp.", claims, meter)
+			return v.StatusAt(now, nil), ErrLicenseExpired
 		}
+		expUnixNano = exp.UTC().UnixNano()
 	}
 
-	if claims.HardwareFingerprint != "" &&
-		claims.HardwareFingerprint != "*" &&
+	if claims.HardwareFingerprint != "*" &&
 		claims.HardwareFingerprint != v.hardwareFingerprint {
-		v.recordFailure("FINGERPRINT_MISMATCH", "License hardware fingerprint does not match host node.", claims)
-		return v.Status(), ErrLicenseHardware
+		v.recordFailure("FINGERPRINT_MISMATCH", "License hardware fingerprint does not match host node.", claims, meter)
+		return v.StatusAt(now, nil), ErrLicenseHardware
 	}
 
 	tier := strings.TrimSpace(claims.PlanTier)
@@ -197,6 +306,8 @@ func (v *LicenseVerifier) Verify(
 	next := &LicenseStatus{
 		Verified:            true,
 		Status:              "ACTIVE_VERIFIED",
+		IssuerKeyConfigured: v.issuerConfigured,
+		PinnedPublicKeyHash: v.pinnedKeyHash,
 		LicenseID:           claims.LicenseID,
 		TenantID:            claims.TenantID,
 		Organization:        claims.Organization,
@@ -209,6 +320,7 @@ func (v *LicenseVerifier) Verify(
 		VerifiedAt:          now.UTC(),
 		Message:             "Ed25519 license verified cleanly via HardwareCryptoEngine.",
 	}
+	v.expiresAtUnixNano.Store(expUnixNano)
 	v.status.Store(next)
 
 	if meter != nil {
@@ -219,10 +331,13 @@ func (v *LicenseVerifier) Verify(
 	return *next, nil
 }
 
-func (v *LicenseVerifier) recordFailure(code, msg string, claims LicenseClaims) {
+func (v *LicenseVerifier) recordFailure(code, msg string, claims LicenseClaims, meter *Meter) {
+	v.expiresAtUnixNano.Store(0)
 	v.status.Store(&LicenseStatus{
 		Verified:            false,
 		Status:              code,
+		IssuerKeyConfigured: v.issuerConfigured,
+		PinnedPublicKeyHash: v.pinnedKeyHash,
 		LicenseID:           claims.LicenseID,
 		TenantID:            claims.TenantID,
 		Organization:        claims.Organization,
@@ -233,4 +348,7 @@ func (v *LicenseVerifier) recordFailure(code, msg string, claims LicenseClaims) 
 		VerifiedPackets:     atomicLoadPackets(v.engine),
 		Message:             msg,
 	})
+	if meter != nil {
+		meter.DowngradeToFreeCore()
+	}
 }

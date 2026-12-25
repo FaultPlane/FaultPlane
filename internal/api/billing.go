@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,8 +11,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devloperdevesh/FaultPlane/internal/auth"
 	"github.com/devloperdevesh/FaultPlane/internal/billing"
 )
+
+type billingAdminContextKey struct{}
+
+// WithBillingAdmin marks a request context as authorized by the configured billing admin token.
+func WithBillingAdmin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, billingAdminContextKey{}, true)
+}
+
+// IsBillingAdmin reports whether the request was authorized via the configured billing admin token.
+func IsBillingAdmin(ctx context.Context) bool {
+	v, ok := ctx.Value(billingAdminContextKey{}).(bool)
+	return ok && v
+}
 
 type quotaUpdateRequest struct {
 	QuotaLimitLoops uint64 `json:"quota_limit_loops"`
@@ -32,7 +47,6 @@ type meterEventRequest struct {
 type licenseVerifyRequest struct {
 	Claims       billing.LicenseClaims `json:"claims"`
 	SignatureHex string                `json:"signature_hex"`
-	PublicKeyHex string                `json:"public_key_hex"`
 }
 
 func writeBillingJSON(w http.ResponseWriter, status int, payload interface{}) {
@@ -99,14 +113,51 @@ func BillingMeterEventHandler(meter *billing.Meter) http.Handler {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid meter event payload"})
 			return
 		}
-		if req.TenantID == "" {
-			req.TenantID = "default-workspace"
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "meter event request must contain one JSON object"})
+			return
 		}
+		tenantID, ok := billing.NormalizeTenantID(req.TenantID)
+		if !ok {
+			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tenant_id format"})
+			return
+		}
+		if !IsBillingAdmin(r.Context()) {
+			if authUserID, hasUser := auth.UserIDFromContext(r.Context()); hasUser {
+				scopedTenant, valid := billing.NormalizeTenantID("user:" + authUserID)
+				if !valid {
+					writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid authenticated tenant identity"})
+					return
+				}
+				if strings.TrimSpace(req.TenantID) != "" && tenantID != scopedTenant {
+					writeBillingJSON(w, http.StatusForbidden, map[string]string{"error": "tenant_id does not match authenticated user"})
+					return
+				}
+				tenantID = scopedTenant
+			}
+		}
+
 		if req.WirePackets == 0 {
 			req.WirePackets = 1
 		}
+		if req.IngressBytes > billing.MaxDeltaPerOp ||
+			req.EgressBytes > billing.MaxDeltaPerOp ||
+			req.WirePackets > billing.MaxDeltaPerOp ||
+			req.InferenceLoops > billing.MaxDeltaPerOp ||
+			req.FailureMaskedLoops > billing.MaxDeltaPerOp ||
+			req.ToolCallHops > billing.MaxDeltaPerOp {
+			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "metric delta exceeds safe per-event limit"})
+			return
+		}
 
-		if allowed, current, limit := meter.AllowTraffic(req.FailureMaskedLoops); !allowed {
+		if _, registered := meter.RegisterTenantBounded(tenantID); !registered && tenantID != "default-workspace" {
+			writeBillingJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "tracked tenant cardinality limit reached",
+			})
+			return
+		}
+
+		if allowed, current, limit := meter.ReserveTraffic(req.FailureMaskedLoops); !allowed {
 			writeBillingJSON(w, http.StatusTooManyRequests, map[string]interface{}{
 				"error":               "enterprise usage quota exceeded under hard-cap enforcement",
 				"current_loops":       current,
@@ -117,8 +168,8 @@ func BillingMeterEventHandler(meter *billing.Meter) http.Handler {
 			return
 		}
 
-		meter.ObserveTenantTraffic(
-			req.TenantID,
+		meter.CommitReservedTenantTraffic(
+			tenantID,
 			req.IngressBytes,
 			req.EgressBytes,
 			req.WirePackets,
@@ -151,6 +202,10 @@ func BillingQuotaHandler(meter *billing.Meter) http.Handler {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid quota update payload"})
 			return
 		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "quota request must contain one JSON object"})
+			return
+		}
 		if req.QuotaLimitLoops > 1_000_000_000 {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "quota_limit_loops exceeds maximum bound"})
 			return
@@ -164,7 +219,7 @@ func BillingQuotaHandler(meter *billing.Meter) http.Handler {
 	})
 }
 
-// BillingLicenseVerifyHandler validates signed Ed25519 hardware-bound licenses via HardwareCryptoEngine.
+// BillingLicenseVerifyHandler validates signed Ed25519 hardware-bound licenses strictly against the server-pinned issuer key.
 func BillingLicenseVerifyHandler(meter *billing.Meter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -184,12 +239,19 @@ func BillingLicenseVerifyHandler(meter *billing.Meter) http.Handler {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid license verification payload"})
 			return
 		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "license verification request must contain one JSON object"})
+			return
+		}
 
-		status, err := meter.License().Verify(req.Claims, req.SignatureHex, req.PublicKeyHex, time.Now().UTC(), meter)
+		status, err := meter.License().Verify(req.Claims, req.SignatureHex, time.Now().UTC(), meter)
 		if err != nil {
 			httpStatus := http.StatusUnauthorized
-			if errors.Is(err, billing.ErrLicenseMalformed) {
+			switch {
+			case errors.Is(err, billing.ErrLicenseMalformed):
 				httpStatus = http.StatusBadRequest
+			case errors.Is(err, billing.ErrLicenseIssuerUnconfigured):
+				httpStatus = http.StatusServiceUnavailable
 			}
 			writeBillingJSON(w, httpStatus, map[string]interface{}{
 				"error":   err.Error(),

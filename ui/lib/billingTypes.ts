@@ -41,6 +41,8 @@ export type QuotaSummary = {
 export type LicenseStatus = {
   verified: boolean;
   status: string;
+  issuer_key_configured?: boolean;
+  pinned_public_key_hash?: string;
   license_id?: string;
   tenant_id?: string;
   organization?: string;
@@ -59,6 +61,7 @@ export type StripeWebhookRecord = {
   event_type: string;
   customer_id?: string;
   amount_usd?: number;
+  native_amount?: number;
   currency?: string;
   livemode: boolean;
   duplicate: boolean;

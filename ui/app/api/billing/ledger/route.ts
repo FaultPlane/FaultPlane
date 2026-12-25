@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { authorizeBillingBridge, BILLING_FETCH_TIMEOUT_MS } from "@/lib/billingServer";
+import {
+  authorizeBillingBridge,
+  BILLING_FETCH_TIMEOUT_MS,
+  buildDaemonHeaders,
+} from "@/lib/billingServer";
 import type { MeteredBillingLedger } from "@/lib/billingTypes";
 
 export const dynamic = "force-dynamic";
@@ -25,10 +29,12 @@ export async function GET(request: Request) {
 
   try {
     const query = format === "csv" ? "?format=csv" : "";
+    const headers = buildDaemonHeaders();
     const response = await fetch(`${auth.daemonOrigin}/api/billing/ledger${query}`, {
       cache: "no-store",
       redirect: "error",
       signal: controller.signal,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
     });
 
     if (!response.ok) {
@@ -66,7 +72,7 @@ export async function GET(request: Request) {
         ledger: null,
         error: controller.signal.aborted
           ? "Go daemon billing ledger request timed out."
-          : "Could not reach the local Go daemon on 127.0.0.1:8080.",
+          : "Could not reach the configured FaultPlane Go daemon endpoint.",
       },
       { headers: { "Cache-Control": "no-store" } },
     );
