@@ -52,13 +52,13 @@ The left sidebar organizes the Control Plane into two main groups (**RUNTIME** a
 | :--- | :--- | :--- |
 | **API Keys** | `/api-keys` | Create and manage API keys used by data-plane agents and CLI tools to authenticate with the Control Plane. |
 | **Pro Estimator** | `/pro` | Estimate commercial FaultPlane Shield™ savings and explore upgrade options. |
-| **Settings** | `/settings` | Configure workspace preferences, environment defaults, and account settings. |
-| **Billing & Plan** | `/billing` | View your current workspace plan and billing details. |
 | **Settings** | `/settings` | Configure workspace preferences, profile details, and runtime defaults. |
 
 ### Additional Views
 
 You can also navigate directly to dedicated resource views from dashboard cards and tables:
+
+- **Billing & Plan** (`/billing`) — View your current workspace plan and billing details.
 
 - **Workloads** (`/workloads`) — Detailed list and status of running workloads.
 - **Workers** (`/workers`) — Individual worker health and standby configuration (standby setup at `/installer`).

@@ -80,14 +80,18 @@ Add this badge to your project README after verifying FaultPlane in your workflo
 
 ---
 
-## Clear Engineering Boundaries
+## Editions: Open-Source Core vs. Pro Team
 
-| Boundary | Guarantee & Behavior |
-| :--- | :--- |
-| **What Is Preserved** | **Acknowledged response stream progress** and active session continuity across worker drops. |
-| **External Side Effects** | Payments and database writes are **never blindly replayed**; pass caller **`Idempotency-Key`** headers. |
-| **Supported Today** | **OpenAI-compatible HTTP/SSE clients**, **LangGraph**, and **vLLM** (`Supported`). |
-| **On the Roadmap** | Kernel eBPF/XDP guards and distributed GPU KV-cache recovery (`Roadmap`). |
+| Capability | Open-Source Core (`Apache-2.0` · Free) | Pro Team Edition (`$299 / ₹24,999 mo`) |
+| :--- | :--- | :--- |
+| **1-Line `base_url` Proxy & SSE Checkpointing** | Included (`localhost:9090/v1`) | Included |
+| **Local Worker Crash & Failover Simulator** | Included (`data-plane/agent_sim`) | Included |
+| **Multi-Worker & Cross-Provider Auto-Failover** | Single local node | **Included** (Automatic failover across backup workers & providers on `429/502/503`) |
+| **Hourly Spend Cap & Infinite-Loop Guard** | — | **Included** (`MAX_HOURLY_SPEND_USD` + blocks repeated tool/prompt loops) |
+| **Real-Time Slack / Discord Crash & Budget Alerts** | — | **Included** (Instant webhook alerts on failover or spend-cap triggers) |
+| **Hosted Control Plane & 1-on-1 Production Setup** | Community GitHub support | **Included** (`app.faultplane.io` + direct founder onboarding) |
+
+> **Want to test Pro on your staging agent?** Start a **14-day free pilot** via **[faultplane.io](https://faultplane.io)** or open a quick setup chat with the maintainer.
 
 ---
 
