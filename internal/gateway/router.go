@@ -1,11 +1,16 @@
 package gateway
 
 import (
+	"crypto/subtle"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/devloperdevesh/FaultPlane/experimental/finops"
 	"github.com/devloperdevesh/FaultPlane/internal/api"
 	"github.com/devloperdevesh/FaultPlane/internal/auth"
+	"github.com/devloperdevesh/FaultPlane/internal/billing"
 	"github.com/devloperdevesh/FaultPlane/internal/config"
 	"github.com/devloperdevesh/FaultPlane/internal/control"
 	"github.com/devloperdevesh/FaultPlane/internal/kernel"
@@ -14,7 +19,8 @@ import (
 )
 
 type Router struct {
-	mux *http.ServeMux
+	mux   *http.ServeMux
+	meter *billing.Meter
 }
 
 func NewRouter(
@@ -78,12 +84,20 @@ func NewRouterWithEngineAndVerifier(
 	engine *RoutingEngine,
 	verifier auth.TokenVerifier,
 ) http.Handler {
-	r := &Router{
-		mux: http.NewServeMux(),
-	}
-
+	cfg := config.Load()
+	meter := billing.NewMeterWithConfig(billing.MeterConfig{
+		StripeWebhookSecret: cfg.StripeWebhookSecret,
+		LicensePublicKeyHex: cfg.LicensePublicKey,
+	})
 	if engine == nil {
 		engine = NewRoutingEngine()
+	}
+	profile := engine.Profile()
+	meter.SetHardwareProfile(string(profile.ActiveTrack), profile.HasAVX512F)
+
+	r := &Router{
+		mux:   http.NewServeMux(),
+		meter: meter,
 	}
 
 	r.registerRoutes(
@@ -97,11 +111,13 @@ func NewRouterWithEngineAndVerifier(
 		smartRuntime,
 		engine,
 		verifier,
+		cfg.BillingAdminToken,
 	)
 
-	return TelemetryMiddleware(
+	return TelemetryMiddlewareWithMeter(
 		collector,
 		telemetryStore,
+		r.meter,
 		r,
 	)
 }
@@ -117,7 +133,14 @@ func (r *Router) registerRoutes(
 	smartRuntime *smart.Runtime,
 	engine *RoutingEngine,
 	verifier auth.TokenVerifier,
+	billingAdminToken string,
 ) {
+	// OpenAI-compatible Ollama chat completions proxy.
+	r.mux.Handle(
+		"/v1/chat/completions",
+		newChatCompletionsProxyWithMeterAndVerifier(r.meter, verifier),
+	)
+
 	r.mux.HandleFunc(
 		"/health",
 		healthHandler(registry),
@@ -162,6 +185,31 @@ func (r *Router) registerRoutes(
 	r.mux.Handle(
 		"/api/finops",
 		finops.NewHandler(registry),
+	)
+
+	r.mux.Handle(
+		"/api/billing/ledger",
+		requireBillingAccess(verifier, billingAdminToken, false, api.BillingLedgerHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/billing/quota",
+		requireBillingAccess(verifier, billingAdminToken, true, api.BillingQuotaHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/billing/ingest",
+		requireBillingAccess(verifier, billingAdminToken, true, api.BillingMeterEventHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/billing/license/verify",
+		requireBillingAccess(verifier, billingAdminToken, true, api.BillingLicenseVerifyHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/billing/stripe/webhook",
+		api.BillingStripeWebhookHandler(r.meter),
 	)
 
 	r.mux.Handle(
@@ -220,19 +268,110 @@ func (r *Router) registerRoutes(
 	if controller != nil {
 		r.mux.Handle(
 			"/api/workflows",
-			auth.RequireSupabaseUser(verifier, api.WorkflowHandler(controller)),
+			auth.RequireSupabaseUser(verifier, withAuthenticatedTenant(api.WorkflowHandler(controller))),
 		)
 
 		r.mux.Handle(
 			"/api/checkpoint",
-			auth.RequireSupabaseUser(verifier, api.CheckpointHandler(controller, telemetryStore)),
+			auth.RequireSupabaseUser(verifier, withAuthenticatedTenant(api.CheckpointHandler(controller, telemetryStore))),
 		)
 
 		r.mux.Handle(
 			"/api/recover",
-			auth.RequireSupabaseUser(verifier, http.HandlerFunc(api.RecoverHandler(controller, telemetryStore))),
+			auth.RequireSupabaseUser(verifier, withAuthenticatedTenant(http.HandlerFunc(api.RecoverHandler(controller, telemetryStore)))),
 		)
 	}
+}
+
+func withAuthenticatedTenant(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if userID, ok := auth.UserIDFromContext(r.Context()); ok {
+			if reqState := meterRequestStateFromContext(r.Context()); reqState != nil {
+				reqState.setTenantID("user:" + userID)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func requireBillingAccess(
+	verifier auth.TokenVerifier,
+	billingAdminToken string,
+	requireAdminTokenWhenConfigured bool,
+	next http.Handler,
+) http.Handler {
+	trimmedAdminToken := strings.TrimSpace(billingAdminToken)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if trimmedAdminToken != "" {
+			if presented := extractBillingAdminToken(r); presented != "" &&
+				subtle.ConstantTimeCompare([]byte(presented), []byte(trimmedAdminToken)) == 1 {
+				next.ServeHTTP(w, r.WithContext(api.WithBillingAdmin(r.Context())))
+				return
+			}
+			if requireAdminTokenWhenConfigured {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="FaultPlane-Billing-Admin"`)
+				http.Error(w, "billing admin authorization required", http.StatusUnauthorized)
+				return
+			}
+		}
+
+		if verifier != nil && verifier.Configured() {
+			auth.RequireSupabaseUser(verifier, next).ServeHTTP(w, r)
+			return
+		}
+
+		if trimmedAdminToken != "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="FaultPlane-Billing-Admin"`)
+			http.Error(w, "billing admin authorization required", http.StatusUnauthorized)
+			return
+		}
+
+		if !isBillingLoopbackRemote(r.RemoteAddr) || !isBillingLocalOrigin(r.Header.Get("Origin")) {
+			http.Error(w, "billing endpoints require authentication or local loopback access", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func extractBillingAdminToken(r *http.Request) string {
+	if hdr := strings.TrimSpace(r.Header.Get("X-FaultPlane-Billing-Admin-Token")); hdr != "" {
+		return hdr
+	}
+	authValues := r.Header.Values("Authorization")
+	if len(authValues) != 1 {
+		return ""
+	}
+	parts := strings.Fields(authValues[0])
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return parts[1]
+	}
+	return ""
+}
+
+func isBillingLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = strings.Trim(remoteAddr, "[]")
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isBillingLocalOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	host := parsed.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (r *Router) ServeHTTP(

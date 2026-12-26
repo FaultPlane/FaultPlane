@@ -5,12 +5,15 @@ import (
 )
 
 type Config struct {
-	Host            string
-	Port            string
-	LogLevel        string
-	BPFObjectPath   string
-	SupabaseURL     string
-	SupabaseAnonKey string
+	Host                string
+	Port                string
+	LogLevel            string
+	BPFObjectPath       string
+	SupabaseURL         string
+	SupabaseAnonKey     string
+	StripeWebhookSecret string
+	LicensePublicKey    string
+	BillingAdminToken   string
 }
 
 func Load() Config {
@@ -30,6 +33,9 @@ func Load() Config {
 			"FAULTPLANE_SUPABASE_ANON_KEY",
 			getEnv("NEXT_PUBLIC_SUPABASE_ANON_KEY", ""),
 		),
+		StripeWebhookSecret: getEnv("STRIPE_WEBHOOK_SECRET", ""),
+		LicensePublicKey:    getEnv("FAULTPLANE_LICENSE_PUBLIC_KEY", ""),
+		BillingAdminToken:   getEnv("FAULTPLANE_BILLING_ADMIN_TOKEN", ""),
 	}
 }
 

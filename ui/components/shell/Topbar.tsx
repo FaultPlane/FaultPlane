@@ -30,12 +30,16 @@ export default function Topbar() {
   const [isSigningOut, setIsSigningOut] = useState(false);
   useEffect(() => {
     let isDark = false;
+    let themeFailure = "";
     try {
       isDark = localStorage.getItem("fp-theme") === "dark";
     } catch (error) {
-      setSignOutError(error instanceof Error ? error.message : "Could not read the appearance preference.");
+      themeFailure = error instanceof Error ? error.message : "Could not read the appearance preference.";
     }
-    const themeTimer = window.setTimeout(() => setDark(isDark), 0);
+    const themeTimer = window.setTimeout(() => {
+      setDark(isDark);
+      if (themeFailure) setSignOutError(themeFailure);
+    }, 0);
     document.documentElement.dataset.theme = isDark ? "dark" : "light";
     const onThemeChange = (event: Event) => {
       const preference = (event as CustomEvent<"light" | "dark">).detail;
