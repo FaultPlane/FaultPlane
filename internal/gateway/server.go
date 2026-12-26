@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"time"
 
@@ -34,6 +35,11 @@ func NewServer(
 // Start starts the gateway HTTP server.
 func (s *Server) Start() error {
 	return s.httpServer.ListenAndServe()
+}
+
+// Serve starts the gateway HTTP server on the provided listener.
+func (s *Server) Serve(l net.Listener) error {
+	return s.httpServer.Serve(l)
 }
 
 // Shutdown gracefully stops the server.
