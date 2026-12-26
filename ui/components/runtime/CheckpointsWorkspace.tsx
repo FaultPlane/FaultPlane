@@ -27,15 +27,25 @@ export default function CheckpointsWorkspace() {
   const [observationError, setObservationError] = useState("");
 
   useEffect(() => {
+    let restored: LiveRecoveryObservation[] = [];
+    let failure = "";
     try {
       const saved: unknown = JSON.parse(window.localStorage.getItem("faultplane:runtime-probes:v1") ?? "[]");
       if (!Array.isArray(saved) || !saved.every(isRecoveryObservation)) {
         throw new Error("Saved probe history has an invalid format.");
       }
-      setObservations(saved);
+      restored = saved;
     } catch (error) {
-      setObservationError(error instanceof Error ? error.message : "Could not load saved probe history.");
+      failure = error instanceof Error ? error.message : "Could not load saved probe history.";
     }
+
+    // Apply the restored state after the commit so the mount does not
+    // cascade into a second synchronous render.
+    const timer = window.setTimeout(() => {
+      if (restored.length > 0) setObservations(restored);
+      if (failure) setObservationError(failure);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   function addObservation(observation: LiveRecoveryObservation) {

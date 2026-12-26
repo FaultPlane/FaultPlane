@@ -113,9 +113,9 @@ The following monospaced diagram illustrates the hardware-enforced memory layout
 |  +---------------------------------------+  +---------------------------------------+             |
 |  | TENANT-0x4A1F RUNTIME REGION          |  | TENANT-0x4A1F DATA PAYLOAD            |             |
 |  | +-----------------------------------+ |  | +-----------------------------------+ |             |
-|  | | Tenant Token Hash: SHA256(OrgA)   | |  | | In-Flight Token KV Cache Stream    | |             |
-|  | | Hardware MPK Tag: Key Domain 0x01 | |  | | Active Pointer: 0x7FFF8A401000     | |             |
-|  | | Structural Offset: 0x00 (Aligned) | |  | | Structural Offset: 0x40 (Aligned)  | |             |
+|  | | Tenant Token Hash: SHA256(OrgA)   | |  | | In-Flight Token KV Cache Stream    | |            |
+|  | | Hardware MPK Tag: Key Domain 0x01 | |  | | Active Pointer: 0x7FFF8A401000     | |            |
+|  | | Structural Offset: 0x00 (Aligned) | |  | | Structural Offset: 0x40 (Aligned)  | |            |
 |  | +-----------------------------------+ |  | +-----------------------------------+ |             |
 |  +---------------------------------------+  +---------------------------------------+             |
 |  ================================== SILICON FENCE ===================================             |
@@ -123,9 +123,9 @@ The following monospaced diagram illustrates the hardware-enforced memory layout
 |  +---------------------------------------+  +---------------------------------------+             |
 |  | HARDWARE PADDING BOUNDARY (ISOLATION) |  | TENANT-0x8B3C RUNTIME REGION          |             |
 |  | +-----------------------------------+ |  | +-----------------------------------+ |             |
-|  | | Zeroed Margin: 64-Byte Guard Band | |  | | Tenant Token Hash: SHA256(OrgB)    | |             |
-|  | | Memory Invalidation Shield        | |  | | Hardware MPK Tag: Key Domain 0x02  | |             |
-|  | | Cross-Talk Damping: Delta = 0     | |  | | Structural Offset: 0xC0 (Aligned)  | |             |
+|  | | Zeroed Margin: 64-Byte Guard Band | |  | | Tenant Token Hash: SHA256(OrgB)    | |            |
+|  | | Memory Invalidation Shield        | |  | | Hardware MPK Tag: Key Domain 0x02  | |            |
+|  | | Cross-Talk Damping: Delta = 0     | |  | | Structural Offset: 0xC0 (Aligned)  | |            |
 |  | +-----------------------------------+ |  | +-----------------------------------+ |             |
 |  +---------------------------------------+  +---------------------------------------+             |
 |                                                                                                   |
@@ -155,7 +155,7 @@ The diagram below details the transparent failover sequence across the Linux tra
   |   | eBPF BPF_MAP_TYPE_SOCKMAP ENGINE (internal/gateway/bpf/)                              |   | 
   |   |                                                                                       |   | 
   |   |   Socket Ingress Table                                                                |   | 
-  |   |   [ FD 104 ] ───► eBPF Stream Parser ───► Zero-Copy Socket Splicing Matrix             |   | 
+  |   |   [ FD 104 ] ───► eBPF Stream Parser ───► Zero-Copy Socket Splicing Matrix            |   | 
   |   +---------------------------------------------------------------------------------------+   | 
   +-----------------------------------------------------------------------------------------------+ 
                                          │                                                          

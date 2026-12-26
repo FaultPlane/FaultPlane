@@ -1,8 +1,8 @@
-//go:build windows
+//go:build !linux
 
 package kernel
 
-// Loader is a Windows-compatible no-op.
+// Loader is a no-op on every platform without eBPF support.
 // FaultPlane's real eBPF loader is implemented in loader_linux.go.
 type Loader struct {
 	loaded bool

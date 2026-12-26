@@ -3534,3 +3534,210 @@ textarea:disabled {
     min-height:40px;
   }
 }
+
+/* ── Developer Onboarding Quick-Start Card ─────────────────────────────── */
+
+.fp-onboarding-card {
+  margin-bottom:16px;
+  padding:16px 18px;
+  border:1px solid var(--fp-border);
+  border-radius:12px;
+  background:var(--fp-panel);
+  box-shadow:var(--fp-shadow);
+}
+
+.fp-onboarding-head {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px;
+  margin-bottom:12px;
+}
+
+.fp-onboarding-head h2 {
+  margin:4px 0 0;
+  font-size:15px;
+  color:var(--fp-text);
+}
+
+.fp-onboarding-steps {
+  list-style:none;
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:10px;
+  margin:0 0 12px;
+  padding:0;
+}
+
+.fp-onboarding-steps li a {
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+  height:100%;
+  padding:11px 12px;
+  border:1px solid var(--fp-border);
+  border-radius:9px;
+  background:var(--fp-bg);
+  text-decoration:none;
+  transition:border-color .15s ease,background-color .15s ease;
+}
+
+.fp-onboarding-steps li a:hover {
+  border-color:var(--fp-blue);
+  background:var(--fp-soft);
+}
+
+.fp-onboarding-steps strong {
+  font-size:12px;
+  color:var(--fp-text);
+}
+
+.fp-onboarding-steps span {
+  font-size:11px;
+  line-height:1.45;
+  color:var(--fp-muted);
+}
+
+.fp-onboarding-foot {
+  margin:0;
+  font-size:11px;
+  color:var(--fp-muted);
+  line-height:1.5;
+}
+
+.fp-onboarding-foot a {
+  color:var(--fp-blue);
+  font-weight:600;
+  text-decoration:none;
+}
+
+.fp-onboarding-foot a:hover {
+  text-decoration:underline;
+}
+
+@media (max-width:780px) {
+  .fp-onboarding-steps {
+    grid-template-columns:1fr;
+  }
+}
+/* ── Ingress Cluster Routing Shunt Canvas ──────────────────────────────── */
+
+.fp-shunt-card {
+  margin-top:18px;
+  padding:18px;
+  border:1px solid var(--fp-border);
+  border-radius:12px;
+  background:var(--fp-panel);
+  box-shadow:var(--fp-shadow);
+}
+
+.fp-shunt-subtitle {
+  margin:4px 0 0;
+  font-size:12px;
+  color:var(--fp-muted);
+}
+
+.fp-shunt-canvas {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:16px;
+  margin-top:14px;
+}
+
+.fp-shunt-column {
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+}
+
+.fp-shunt-column h3 {
+  margin:0;
+  font-size:12px;
+  text-transform:uppercase;
+  letter-spacing:.05em;
+  color:var(--fp-muted);
+}
+
+.fp-shunt-node,
+.fp-shunt-dropzone {
+  padding:12px;
+  border:1px solid var(--fp-border);
+  border-radius:10px;
+  background:var(--fp-bg);
+}
+
+.fp-shunt-node {
+  cursor:grab;
+}
+
+.fp-shunt-node.is-dragging {
+  opacity:.6;
+}
+
+.fp-shunt-node-head,
+.fp-shunt-dropzone-head {
+  display:flex;
+  align-items:center;
+  gap:7px;
+  font-size:12px;
+  color:var(--fp-text);
+}
+
+.fp-shunt-node-head .fp-status-label {
+  margin-left:auto;
+}
+
+.fp-shunt-node small,
+.fp-shunt-bound small {
+  display:block;
+  margin-top:3px;
+  font-size:11px;
+  color:var(--fp-muted);
+}
+
+.fp-shunt-node-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:9px;
+}
+
+.fp-shunt-dropzone {
+  border-style:dashed;
+}
+
+.fp-shunt-dropzone.is-over {
+  border-color:var(--fp-blue);
+  background:var(--fp-soft);
+}
+
+.fp-shunt-dropzone.is-bound {
+  border-style:solid;
+  border-color:#0dbb72;
+}
+
+.fp-shunt-bound {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin-top:8px;
+}
+
+.fp-shunt-placeholder {
+  margin:8px 0 0;
+  font-size:11px;
+  color:var(--fp-muted);
+}
+
+.fp-shunt-latency {
+  margin:2px 0 0;
+  font-size:11px;
+  color:var(--fp-blue);
+}
+
+@media (max-width:860px) {
+  .fp-shunt-canvas {
+    grid-template-columns:1fr;
+  }
+}

@@ -18,13 +18,20 @@ export default function AccountSettings() {
   useEffect(() => {
     let active = true;
     let initialTheme: ThemePreference = "light";
+    let themeFailure = "";
     try {
       initialTheme = window.localStorage.getItem("fp-theme") === "dark" ? "dark" : "light";
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Could not read the appearance preference.");
+      themeFailure = caught instanceof Error ? caught.message : "Could not read the appearance preference.";
     }
-    setTheme(initialTheme);
     document.documentElement.dataset.theme = initialTheme;
+
+    // Apply the stored preference after the commit so the mount does not
+    // cascade into a second synchronous render.
+    const themeTimer = window.setTimeout(() => {
+      setTheme(initialTheme);
+      if (themeFailure) setError(themeFailure);
+    }, 0);
 
     const onThemeChange = (event: Event) => {
       const preference = (event as CustomEvent<ThemePreference>).detail;
@@ -52,6 +59,7 @@ export default function AccountSettings() {
 
     return () => {
       active = false;
+      window.clearTimeout(themeTimer);
       window.removeEventListener(themePreferenceEvent, onThemeChange);
     };
   }, []);
