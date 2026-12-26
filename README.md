@@ -107,6 +107,7 @@ Add this badge to your project README after verifying FaultPlane in your workflo
 
 | Resource | Details |
 | :--- | :--- |
+| **Dashboard Guide** | See **[docs/dashboard-guide.md](./docs/dashboard-guide.md)** for a beginner-friendly walkthrough of dashboard sections and terminology. |
 | **Security** | Review **[SECURITY.md](./SECURITY.md)** for responsible disclosure and self-hosted VPC data boundaries. |
 | **Contributing** | See **[CONTRIBUTING.md](./CONTRIBUTING.md)** and **[open issues](https://github.com)** to contribute. |
 | **License** | Core runtime is licensed under **[Apache-2.0](./LICENSE)**. |
