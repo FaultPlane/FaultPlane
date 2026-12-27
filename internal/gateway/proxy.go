@@ -122,6 +122,12 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		}
 
 		failedOver = true
+		log.Printf(
+			"gateway failover: upstream=%s status=%d headers=%v",
+			p.backupURL,
+			primaryResponse.StatusCode,
+			redactHeadersForLog(r.Header),
+		)
 		backupResponse, backupErr := p.forward(
 			r.Context(),
 			p.backupURL,
@@ -234,11 +240,52 @@ func (p *chatCompletionsProxy) forward(
 	}
 	req.Header.Set("Accept", accept)
 
-	if authorization := incoming.Header.Get("Authorization"); authorization != "" {
-		req.Header.Set("Authorization", authorization)
+	for _, key := range forwardedControlHeaders {
+		for _, val := range incoming.Header.Values(key) {
+			if val != "" {
+				req.Header.Add(key, val)
+			}
+		}
+	}
+	for key, vals := range incoming.Header {
+		if strings.HasPrefix(strings.ToLower(key), "x-ratelimit-") {
+			for _, val := range vals {
+				if val != "" {
+					req.Header.Add(key, val)
+				}
+			}
+		}
 	}
 
 	return p.client.Do(req)
+}
+
+var forwardedControlHeaders = []string{
+	"Authorization",
+	"X-API-Key",
+	"Idempotency-Key",
+	"X-Request-ID",
+	"X-Correlation-ID",
+	"X-FaultPlane-Tenant-ID",
+	"X-FaultPlane-Session-ID",
+	"OpenAI-Organization",
+	"OpenAI-Project",
+}
+
+func redactHeadersForLog(headers http.Header) map[string]string {
+	out := make(map[string]string, len(headers))
+	for key, vals := range headers {
+		if len(vals) == 0 {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if lower == "authorization" || lower == "x-api-key" || lower == "proxy-authorization" || lower == "cookie" {
+			out[key] = "[REDACTED]"
+			continue
+		}
+		out[key] = strings.Join(vals, ",")
+	}
+	return out
 }
 
 func buildUpstreamURL(baseURL string) (string, error) {
