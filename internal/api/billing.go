@@ -110,27 +110,27 @@ func BillingMeterEventHandler(meter *billing.Meter) http.Handler {
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&req); err != nil {
-			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid meter event payload"})
+			WriteStructuredError(w, http.StatusBadRequest, "ERR_INVALID_PAYLOAD", "invalid meter event payload", "MALFORMED_JSON")
 			return
 		}
 		if err := decoder.Decode(&struct{}{}); err != io.EOF {
-			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "meter event request must contain one JSON object"})
+			WriteStructuredError(w, http.StatusBadRequest, "ERR_INVALID_PAYLOAD", "meter event request must contain one JSON object", "MULTIPLE_JSON_OBJECTS")
 			return
 		}
 		tenantID, ok := billing.NormalizeTenantID(req.TenantID)
 		if !ok {
-			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid tenant_id format"})
+			WriteStructuredError(w, http.StatusBadRequest, "ERR_INVALID_TENANT", "invalid tenant_id format", "INVALID_TENANT_ID")
 			return
 		}
 		if !IsBillingAdmin(r.Context()) {
 			if authUserID, hasUser := auth.UserIDFromContext(r.Context()); hasUser {
 				scopedTenant, valid := billing.NormalizeTenantID("user:" + authUserID)
 				if !valid {
-					writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid authenticated tenant identity"})
+					WriteStructuredError(w, http.StatusBadRequest, "ERR_INVALID_TENANT", "invalid authenticated tenant identity", "INVALID_AUTH_TENANT")
 					return
 				}
 				if strings.TrimSpace(req.TenantID) != "" && tenantID != scopedTenant {
-					writeBillingJSON(w, http.StatusForbidden, map[string]string{"error": "tenant_id does not match authenticated user"})
+					WriteStructuredError(w, http.StatusForbidden, "ERR_TENANT_MISMATCH", "tenant_id does not match authenticated user", "TENANT_FORBIDDEN")
 					return
 				}
 				tenantID = scopedTenant
@@ -146,14 +146,12 @@ func BillingMeterEventHandler(meter *billing.Meter) http.Handler {
 			req.InferenceLoops > billing.MaxDeltaPerOp ||
 			req.FailureMaskedLoops > billing.MaxDeltaPerOp ||
 			req.ToolCallHops > billing.MaxDeltaPerOp {
-			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "metric delta exceeds safe per-event limit"})
+			WriteStructuredError(w, http.StatusBadRequest, "ERR_DELTA_LIMIT_EXCEEDED", "metric delta exceeds safe per-event limit", "PER_EVENT_CAP_EXCEEDED")
 			return
 		}
 
 		if _, registered := meter.RegisterTenantBounded(tenantID); !registered && tenantID != "default-workspace" {
-			writeBillingJSON(w, http.StatusTooManyRequests, map[string]string{
-				"error": "tracked tenant cardinality limit reached",
-			})
+			WriteStructuredError(w, http.StatusTooManyRequests, "ERR_TENANT_CARDINALITY_LIMIT", "tracked tenant cardinality limit reached", "TENANT_LIMIT_REACHED")
 			return
 		}
 
