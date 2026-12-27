@@ -112,9 +112,27 @@ func (m *Manager) start(
 	)
 
 	server := NewServer(handler, m.config)
+	return m.serveWithShutdown(ctx, server, server.Start)
+}
+
+func (m *Manager) serveWithShutdown(
+	ctx context.Context,
+	server *Server,
+	startFn func() error,
+) error {
+	shutdownDone := make(chan struct{})
+	serveDone := make(chan struct{})
 
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+
+		select {
+		case <-ctx.Done():
+		case <-serveDone:
+			return
+		}
+
+		m.logger.Info("gateway shutdown initiated")
 
 		shutdownCtx, cancel := context.WithTimeout(
 			context.Background(),
@@ -127,10 +145,15 @@ func (m *Manager) start(
 				"gateway shutdown failed",
 				"error", err,
 			)
+			return
 		}
+
+		m.logger.Info("gateway shutdown completed cleanly")
 	}()
 
-	err := server.Start()
+	err := startFn()
+	close(serveDone)
+	<-shutdownDone
 
 	if err == http.ErrServerClosed {
 		return nil
