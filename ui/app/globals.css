@@ -3432,6 +3432,109 @@ textarea:disabled {
   }
 }
 
+/* ── Standardized Button System ────────────────────────────────────────── */
+
+.fp-primary-button,
+.fp-secondary-button,
+.fp-destructive-button {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  min-height:36px;
+  padding:0 14px;
+  border-radius:8px;
+  font-size:12px;
+  font-weight:600;
+  line-height:1;
+  text-decoration:none;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:background-color .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease,opacity .15s ease;
+}
+
+.fp-primary-button {
+  border:1px solid #1262ed;
+  background:#1262ed;
+  color:#ffffff;
+}
+
+.fp-primary-button:hover:not(:disabled) {
+  background:#0f53ca;
+  border-color:#0f53ca;
+}
+
+.fp-primary-button:active:not(:disabled) {
+  background:#0c45aa;
+  border-color:#0c45aa;
+}
+
+.fp-secondary-button {
+  border:1px solid var(--fp-border);
+  background:var(--fp-panel);
+  color:var(--fp-text);
+}
+
+.fp-secondary-button:hover:not(:disabled) {
+  background:var(--fp-soft);
+  border-color:#94a3b8;
+}
+
+.fp-secondary-button:active:not(:disabled) {
+  background:var(--fp-bg);
+}
+
+.fp-destructive-button {
+  border:1px solid #dc2626;
+  background:#dc2626;
+  color:#ffffff;
+}
+
+.fp-destructive-button:hover:not(:disabled) {
+  background:#b91c1c;
+  border-color:#b91c1c;
+}
+
+.fp-destructive-button:active:not(:disabled) {
+  background:#991b1b;
+  border-color:#991b1b;
+}
+
+.fp-primary-button:focus-visible,
+.fp-secondary-button:focus-visible,
+.fp-destructive-button:focus-visible,
+.fp-icon-button:focus-visible,
+.fp-inline-add button:focus-visible,
+.fp-resource-create button:focus-visible,
+.fp-resource-share button:focus-visible,
+.fp-settings-password form>button:focus-visible,
+.fp-settings-control-actions button:focus-visible {
+  outline:2px solid #1A73E8;
+  outline-offset:2px;
+}
+
+.fp-primary-button:disabled,
+.fp-secondary-button:disabled,
+.fp-destructive-button:disabled,
+.fp-inline-add button:disabled,
+.fp-icon-button:disabled {
+  opacity:.55;
+  cursor:not-allowed;
+  pointer-events:none;
+}
+
+.fp-inline-add button:hover:not(:disabled) {
+  background:#0f53ca;
+}
+
+@media (max-width:680px) {
+  .fp-primary-button,
+  .fp-secondary-button,
+  .fp-destructive-button {
+    min-height:40px;
+  }
+}
+
 /* ── Developer Onboarding Quick-Start Card ─────────────────────────────── */
 
 .fp-onboarding-card {
