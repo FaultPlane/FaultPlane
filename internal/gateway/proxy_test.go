@@ -224,3 +224,73 @@ func TestChatCompletionsProxyRejectsNonPost(t *testing.T) {
 			response.Code)
 	}
 }
+
+func TestShouldTriggerFailoverConsistency(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusCode int
+		bodyEmpty  bool
+		want       bool
+	}{
+		{name: "empty status", statusCode: 0, bodyEmpty: false, want: true},
+		{name: "empty 200 body", statusCode: http.StatusOK, bodyEmpty: true, want: true},
+		{name: "502 bad gateway", statusCode: http.StatusBadGateway, bodyEmpty: false, want: true},
+		{name: "503 unavailable", statusCode: http.StatusServiceUnavailable, bodyEmpty: false, want: true},
+		{name: "504 gateway timeout", statusCode: http.StatusGatewayTimeout, bodyEmpty: false, want: true},
+		{name: "200 with body", statusCode: http.StatusOK, bodyEmpty: false, want: false},
+		{name: "400 bad request with body", statusCode: http.StatusBadRequest, bodyEmpty: false, want: false},
+	}
+
+	for _, tc := range cases {
+		if got := ShouldTriggerFailover(tc.statusCode, tc.bodyEmpty); got != tc.want {
+			t.Fatalf("%s: ShouldTriggerFailover(%d, %v) = %v, want %v",
+				tc.name, tc.statusCode, tc.bodyEmpty, got, tc.want)
+		}
+	}
+}
+
+func TestChatCompletionsProxyFailsOverOnEmpty200And504(t *testing.T) {
+	var primaryMode string
+	primary := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			if primaryMode == "504" {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		},
+	))
+	defer primary.Close()
+
+	backup := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"from-backup"}`)
+		},
+	))
+	defer backup.Close()
+
+	t.Setenv("OLLAMA_BASE_URL", primary.URL+"/v1")
+	t.Setenv("UPSTREAM_BASE_URL", "")
+	t.Setenv("BACKUP_UPSTREAM_URL", backup.URL+"/v1")
+
+	handler := newChatCompletionsProxy()
+
+	for _, mode := range []string{"empty200", "504"} {
+		primaryMode = mode
+		req := httptest.NewRequest(
+			http.MethodPost,
+			"/v1/chat/completions",
+			strings.NewReader(`{"model":"llama3.2"}`),
+		)
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+
+		if res.Code != http.StatusOK {
+			t.Fatalf("mode %s: expected failover 200, got %d: %s", mode, res.Code, res.Body.String())
+		}
+		if !strings.Contains(res.Body.String(), "from-backup") {
+			t.Fatalf("mode %s: expected backup body, got %s", mode, res.Body.String())
+		}
+	}
+}

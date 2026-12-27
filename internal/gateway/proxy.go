@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -114,31 +115,37 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		}
 	}
 
-	if isFailoverStatus(primaryResponse.StatusCode) &&
-		p.backupURL != "" {
+	var responseReader io.Reader
+	if primaryResponse != nil {
+		var bodyEmpty bool
+		responseReader, bodyEmpty = inspectResponseBody(primaryResponse)
+		if ShouldTriggerFailover(primaryResponse.StatusCode, bodyEmpty) &&
+			p.backupURL != "" {
 
-		if err := primaryResponse.Body.Close(); err != nil {
-			log.Printf("failed to close primary response body: %v", err)
-		}
+			if err := primaryResponse.Body.Close(); err != nil {
+				log.Printf("failed to close primary response body: %v", err)
+			}
 
-		failedOver = true
-		backupResponse, backupErr := p.forward(
-			r.Context(),
-			p.backupURL,
-			body,
-			r,
-		)
-
-		if backupErr != nil {
-			http.Error(
-				w,
-				"backup upstream unavailable",
-				http.StatusBadGateway,
+			failedOver = true
+			backupResponse, backupErr := p.forward(
+				r.Context(),
+				p.backupURL,
+				body,
+				r,
 			)
-			return
-		}
 
-		primaryResponse = backupResponse
+			if backupErr != nil {
+				http.Error(
+					w,
+					"backup upstream unavailable",
+					http.StatusBadGateway,
+				)
+				return
+			}
+
+			primaryResponse = backupResponse
+			responseReader = primaryResponse.Body
+		}
 	}
 
 	defer func() {
@@ -174,7 +181,7 @@ func (p *chatCompletionsProxy) ServeHTTP(
 
 	w.WriteHeader(primaryResponse.StatusCode)
 
-	if err := streamResponse(w, primaryResponse.Body); err != nil {
+	if err := streamResponse(w, responseReader); err != nil {
 		return
 	}
 }
@@ -257,9 +264,28 @@ func buildUpstreamURL(baseURL string) (string, error) {
 	return parsed.String(), nil
 }
 
-func isFailoverStatus(status int) bool {
-	return status == http.StatusBadGateway ||
-		status == http.StatusServiceUnavailable
+// ShouldTriggerFailover returns true when an upstream response should fall
+// back to the standby upstream: empty/missing HTTP status, empty response
+// body, or retryable gateway errors (502, 503, 504).
+func ShouldTriggerFailover(statusCode int, bodyEmpty bool) bool {
+	if statusCode <= 0 || bodyEmpty {
+		return true
+	}
+	return statusCode == http.StatusBadGateway ||
+		statusCode == http.StatusServiceUnavailable ||
+		statusCode == http.StatusGatewayTimeout
+}
+
+func inspectResponseBody(resp *http.Response) (io.Reader, bool) {
+	if resp == nil || resp.Body == nil || resp.ContentLength == 0 {
+		return bytes.NewReader(nil), true
+	}
+	buffered := bufio.NewReaderSize(resp.Body, 4096)
+	_, err := buffered.Peek(1)
+	if err != nil {
+		return buffered, true
+	}
+	return buffered, false
 }
 
 func copyProxyHeaders(
