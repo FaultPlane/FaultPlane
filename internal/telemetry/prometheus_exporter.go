@@ -6,6 +6,18 @@ import (
 	"sync/atomic"
 )
 
+var payloadLimitExceededTotal atomic.Uint64
+
+// RecordPayloadLimitExceeded increments the payload limit exceeded counter.
+func RecordPayloadLimitExceeded() {
+	payloadLimitExceededTotal.Add(1)
+}
+
+// PayloadLimitExceededTotal returns the total number of rejected oversized payloads.
+func PayloadLimitExceededTotal() uint64 {
+	return payloadLimitExceededTotal.Load()
+}
+
 // EnterpriseTractionCollector exposes legacy traffic and failover metrics.
 // Registry-backed runtime metrics are exported by PrometheusHandler.
 type EnterpriseTractionCollector struct {
@@ -143,6 +155,10 @@ func PrometheusHandler(registry *Registry) http.Handler {
 
 		writeCounter("faultplane_checkpoints_total",
 			"Total runtime checkpoints.", runtimeMetrics.Checkpoints)
+
+		writeCounter("faultplane_payload_limit_exceeded_total",
+			"Total requests rejected due to exceeding MAX_STREAM_PAYLOAD_BYTES.",
+			PayloadLimitExceededTotal())
 
 		writeGauge("faultplane_average_latency_seconds",
 			"Average runtime latency in seconds.", runtimeMetrics.AverageLatency()/1000)

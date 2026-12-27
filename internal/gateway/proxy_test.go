@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/devloperdevesh/FaultPlane/internal/telemetry"
 )
 
 func TestChatCompletionsProxyStreamsResponse(t *testing.T) {
@@ -222,5 +224,56 @@ func TestChatCompletionsProxyRejectsNonPost(t *testing.T) {
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected status 405, got %d",
 			response.Code)
+	}
+}
+
+func TestChatCompletionsProxyRejectsOversizedPayloadWith413(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"ok"}`)
+		},
+	))
+	defer upstream.Close()
+
+	t.Setenv("OLLAMA_BASE_URL", upstream.URL+"/v1")
+	t.Setenv("UPSTREAM_BASE_URL", "")
+	t.Setenv("BACKUP_UPSTREAM_URL", "")
+	t.Setenv("MAX_STREAM_PAYLOAD_BYTES", "64")
+
+	beforeCount := telemetry.PayloadLimitExceededTotal()
+	handler := newChatCompletionsProxy()
+
+	oversized := `{"model":"llama3.2","prompt":"` + strings.Repeat("a", 128) + `"}`
+	reqTooLarge := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(oversized),
+	)
+	resTooLarge := httptest.NewRecorder()
+	handler.ServeHTTP(resTooLarge, reqTooLarge)
+
+	if resTooLarge.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected status 413, got %d: %s",
+			resTooLarge.Code, resTooLarge.Body.String())
+	}
+	if !strings.Contains(resTooLarge.Body.String(), "payload too large") {
+		t.Fatalf("expected 413 JSON error body, got %s", resTooLarge.Body.String())
+	}
+	if telemetry.PayloadLimitExceededTotal() <= beforeCount {
+		t.Fatalf("expected payload limit exceeded counter to increment")
+	}
+
+	reqValid := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		strings.NewReader(`{"model":"llama3.2"}`),
+	)
+	resValid := httptest.NewRecorder()
+	handler.ServeHTTP(resValid, reqValid)
+
+	if resValid.Code != http.StatusOK {
+		t.Fatalf("expected subsequent valid request to succeed with 200, got %d: %s",
+			resValid.Code, resValid.Body.String())
 	}
 }
