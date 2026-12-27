@@ -3,6 +3,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/devloperdevesh/FaultPlane/internal/auth"
 	"github.com/devloperdevesh/FaultPlane/internal/billing"
+	"github.com/devloperdevesh/FaultPlane/internal/config"
+	"github.com/devloperdevesh/FaultPlane/internal/telemetry"
 )
 
 const (
@@ -22,11 +26,12 @@ const (
 )
 
 type chatCompletionsProxy struct {
-	client     *http.Client
-	primaryURL string
-	backupURL  string
-	meter      *billing.Meter
-	verifier   auth.TokenVerifier
+	client          *http.Client
+	primaryURL      string
+	backupURL       string
+	meter           *billing.Meter
+	verifier        auth.TokenVerifier
+	maxPayloadBytes int64
 }
 
 func newChatCompletionsProxy() http.Handler {
@@ -47,10 +52,11 @@ func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier 
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
 		},
-		primaryURL: strings.TrimRight(primaryURL, "/"),
-		backupURL:  strings.TrimRight(backupURL, "/"),
-		meter:      meter,
-		verifier:   verifier,
+		primaryURL:      strings.TrimRight(primaryURL, "/"),
+		backupURL:       strings.TrimRight(backupURL, "/"),
+		meter:           meter,
+		verifier:        verifier,
+		maxPayloadBytes: config.LoadMaxStreamPayloadBytes(),
 	}
 }
 
@@ -71,8 +77,25 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		return
 	}
 
+	maxBytes := p.maxPayloadBytes
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxStreamPayloadBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			telemetry.RecordPayloadLimitExceeded()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":     "payload too large",
+				"max_bytes": maxBytes,
+			})
+			return
+		}
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return
 	}
