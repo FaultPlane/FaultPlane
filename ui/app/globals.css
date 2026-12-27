@@ -3517,6 +3517,48 @@ textarea:disabled {
     grid-template-columns:1fr;
   }
 }
+.fp-empty-actions {
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+  margin-left:auto;
+}
+
+.fp-secondary-button {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  min-height:36px;
+  padding:0 14px;
+  border:1px solid var(--fp-border);
+  border-radius:8px;
+  background:var(--fp-panel);
+  color:var(--fp-text);
+  font-size:12px;
+  font-weight:600;
+  text-decoration:none;
+  white-space:nowrap;
+  transition:background-color .15s ease,border-color .15s ease;
+}
+
+.fp-secondary-button:hover {
+  background:var(--fp-soft);
+  border-color:#94a3b8;
+}
+
+@media (max-width:680px) {
+  .fp-empty-actions {
+    width:100%;
+    margin-left:0;
+  }
+  .fp-empty-actions .fp-primary-button,
+  .fp-empty-actions .fp-secondary-button {
+    width:100%;
+  }
+}
+
 /* ── Ingress Cluster Routing Shunt Canvas ──────────────────────────────── */
 
 .fp-shunt-card {

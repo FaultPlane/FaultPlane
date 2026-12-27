@@ -1,5 +1,6 @@
 import { ReactNode } from "react";
 import Link from "next/link";
+import { Inbox } from "lucide-react";
 
 interface Column<T> {
   header: string;
@@ -45,8 +46,14 @@ export default function DataTable<T>({
           {data.length === 0 ? (
             <tr>
               <td colSpan={columns.length} className="fp-data-table-empty">
-                <p>{emptyMessage}</p>
-                {emptyAction && <Link className="fp-primary-button" href={emptyAction.href}>{emptyAction.label}</Link>}
+                <div className="fp-empty-state">
+                  <span className="fp-empty-icon blue"><Inbox size={20} /></span>
+                  <div>
+                    <h3>No {title.toLowerCase()} yet</h3>
+                    <p>{emptyMessage}</p>
+                  </div>
+                  {emptyAction && <Link className="fp-primary-button" href={emptyAction.href}>{emptyAction.label}</Link>}
+                </div>
               </td>
             </tr>
           ) : data.map((row, index) => (
