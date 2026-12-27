@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devloperdevesh/FaultPlane/internal/api"
 	"github.com/devloperdevesh/FaultPlane/internal/auth"
 	"github.com/devloperdevesh/FaultPlane/internal/billing"
 )
@@ -67,13 +68,13 @@ func (p *chatCompletionsProxy) ServeHTTP(
 	r *http.Request,
 ) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		api.WriteStructuredError(w, http.StatusMethodNotAllowed, "ERR_METHOD_NOT_ALLOWED", "method not allowed", "UNSUPPORTED_HTTP_METHOD")
 		return
 	}
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, "failed to read request body", http.StatusBadRequest)
+		api.WriteStructuredError(w, http.StatusBadRequest, "ERR_INVALID_REQUEST_BODY", "failed to read request body", "BODY_READ_FAILED")
 		return
 	}
 
@@ -88,10 +89,12 @@ func (p *chatCompletionsProxy) ServeHTTP(
 
 	if err != nil {
 		if p.backupURL == "" {
-			http.Error(
+			api.WriteStructuredError(
 				w,
-				"primary upstream unavailable: "+err.Error(),
 				http.StatusBadGateway,
+				"ERR_UPSTREAM_UNAVAILABLE",
+				"primary upstream unavailable: "+err.Error(),
+				"PRIMARY_UPSTREAM_UNAVAILABLE",
 			)
 			return
 		}
@@ -105,10 +108,12 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		)
 
 		if err != nil {
-			http.Error(
+			api.WriteStructuredError(
 				w,
-				"primary and backup upstream unavailable",
 				http.StatusBadGateway,
+				"ERR_UPSTREAM_UNAVAILABLE",
+				"primary and backup upstream unavailable",
+				"ALL_UPSTREAMS_UNAVAILABLE",
 			)
 			return
 		}
