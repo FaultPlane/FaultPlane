@@ -322,14 +322,29 @@ describe("proxy authentication", () => {
     "/account",
     "/pro",
     "/checkout",
+    "/api/onboarding/license",
   ])("server-verifies access to %s", async (path) => {
     mocks.getUser.mockResolvedValue({ data: { user: null } });
 
     const response = await proxy(new NextRequest(`https://faultplane.test${path}`));
 
-    expect(response.status).toBe(307);
-    expect(response.headers.get("location")).toBe("https://faultplane.test/login");
+    if (path.startsWith("/api/")) {
+      expect(response.status).toBe(401);
+    } else {
+      expect(response.status).toBe(307);
+      expect(response.headers.get("location")).toBe("https://faultplane.test/login");
+    }
     expect(mocks.getUser).toHaveBeenCalledOnce();
+  });
+
+  it("allows localhost development access to /api/onboarding/license when running locally", async () => {
+    vi.stubEnv("NODE_ENV", "development");
+    const response = await proxy(new NextRequest("http://localhost:3000/api/onboarding/license", {
+      headers: { host: "localhost:3000" },
+    }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(mocks.getUser).not.toHaveBeenCalled();
   });
 
   it("does not bypass route authentication for dotted paths beneath protected routes", async () => {

@@ -19,8 +19,9 @@ import (
 )
 
 type Router struct {
-	mux   *http.ServeMux
-	meter *billing.Meter
+	mux      *http.ServeMux
+	meter    *billing.Meter
+	hookCtrl *billing.DataPlaneHookController
 }
 
 func NewRouter(
@@ -88,6 +89,7 @@ func NewRouterWithEngineAndVerifier(
 	meter := billing.NewMeterWithConfig(billing.MeterConfig{
 		StripeWebhookSecret: cfg.StripeWebhookSecret,
 		LicensePublicKeyHex: cfg.LicensePublicKey,
+		RevokedLicenseIDs:   cfg.RevokedLicenseIDs,
 	})
 	if engine == nil {
 		engine = NewRoutingEngine()
@@ -95,9 +97,17 @@ func NewRouterWithEngineAndVerifier(
 	profile := engine.Profile()
 	meter.SetHardwareProfile(string(profile.ActiveTrack), profile.HasAVX512F)
 
+	var kernelHookCountFn func() int
+	if kernelMonitor != nil {
+		kernelHookCountFn = func() int {
+			return len(kernelMonitor.Hooks())
+		}
+	}
+
 	r := &Router{
-		mux:   http.NewServeMux(),
-		meter: meter,
+		mux:      http.NewServeMux(),
+		meter:    meter,
+		hookCtrl: billing.NewDataPlaneHookController(kernelHookCountFn),
 	}
 
 	r.registerRoutes(
@@ -205,6 +215,26 @@ func (r *Router) registerRoutes(
 	r.mux.Handle(
 		"/api/billing/license/verify",
 		requireBillingAccess(verifier, billingAdminToken, true, api.BillingLicenseVerifyHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/status",
+		requireBillingAccess(verifier, billingAdminToken, false, api.OnboardingLicenseStatusHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/verify",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingLicenseVerifyHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/hooks/initialize",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingHooksInitializeHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/revoke",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingLicenseRevokeHandler(r.meter, r.hookCtrl)),
 	)
 
 	r.mux.Handle(

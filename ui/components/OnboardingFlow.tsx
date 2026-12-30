@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import { ArrowLeft, ArrowRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Lock, ShieldCheck } from "lucide-react";
+import CorporateLicensingConsole from "@/components/onboarding/CorporateLicensingConsole";
+import type { OnboardingLicenseSnapshot } from "@/lib/onboardingLicenseTypes";
 import { notifyWorkspaceChange, workspaceStorageKey } from "@/lib/workspacePreference";
 
 const roles = ["Founder", "Software Engineering", "Data or ML", "Platform / Infra", "Student", "Other"];
@@ -13,12 +15,17 @@ export default function OnboardingFlow({
   userId: string;
   onComplete?: (workspaceName: string) => void;
 }) {
-  const [step, setStep] = useState<1 | 2>(1);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [role, setRole] = useState("");
   const [projectName, setProjectName] = useState("");
+  const [licenseSnapshot, setLicenseSnapshot] = useState<OnboardingLicenseSnapshot | null>(null);
   const [error, setError] = useState("");
 
-  function complete(workspaceName: string) {
+  const enterpriseHooksUnlocked = Boolean(
+    licenseSnapshot?.license.verified && licenseSnapshot?.data_plane.hooks_initialized,
+  );
+
+  function complete(workspaceName: string, enterpriseVerified: boolean) {
     try {
       const storageKey = workspaceStorageKey(userId);
       const saved = window.localStorage.getItem(storageKey);
@@ -53,6 +60,10 @@ export default function OnboardingFlow({
       }));
       window.localStorage.setItem(`faultplane:onboarding-complete:${userId}`, "true");
       window.localStorage.setItem(`faultplane:onboarding-role:${userId}`, role);
+      window.localStorage.setItem(
+        `faultplane:enterprise-hooks-unlocked:${userId}`,
+        enterpriseVerified ? "true" : "false",
+      );
       notifyWorkspaceChange(userId, { id: "primary", name: workspaceName });
       setError("");
       onComplete?.(workspaceName);
@@ -61,21 +72,34 @@ export default function OnboardingFlow({
     }
   }
 
-  function finish() {
+  function finishEnterprise() {
+    if (!enterpriseHooksUnlocked) {
+      setError("Verify a valid corporate Ed25519 license and initialize hooks first, or continue in Free Core mode.");
+      return;
+    }
+    const name = projectName.trim() || "Enterprise";
+    complete(`${name} Workspace`, true);
+  }
+
+  function finishFreeCore() {
     const name = projectName.trim();
-    if (!name) return;
-    complete(`${name} Workspace`);
+    complete(name ? `${name} Workspace` : "My Workspace", false);
   }
 
   function skip() {
-    complete("My Workspace");
+    complete("My Workspace", false);
   }
 
   return (
     <div className="fp-onboarding-backdrop" role="presentation">
-      <section className="fp-onboarding-modal" role="dialog" aria-modal="true" aria-labelledby="fp-onboarding-title">
+      <section
+        className={`fp-onboarding-modal ${step === 3 ? "is-wide" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="fp-onboarding-title"
+      >
         <header>
-          <span>Step {step} of 2</span>
+          <span>Step {step} of 3</span>
           <button type="button" onClick={skip}>Skip</button>
         </header>
         {step === 1 ? (
@@ -95,12 +119,12 @@ export default function OnboardingFlow({
               ))}
             </div>
             <div className="fp-onboarding-actions">
-              <button type="button" className="fp-control-primary" disabled={!role} onClick={() => setStep(2)}>
+              <button type="button" className="fp-control-primary fp-cta-solid" disabled={!role} onClick={() => setStep(2)}>
                 Continue <ArrowRight size={14} />
               </button>
             </div>
           </div>
-        ) : (
+        ) : step === 2 ? (
           <div className="fp-onboarding-step">
             <h2 id="fp-onboarding-title">Which project or company is this for?</h2>
             <label>
@@ -113,10 +137,54 @@ export default function OnboardingFlow({
               />
             </label>
             <div className="fp-onboarding-actions">
-              <button type="button" onClick={() => setStep(1)}><ArrowLeft size={14} /> Back</button>
-              <button type="button" className="fp-control-primary" disabled={!projectName.trim()} onClick={finish}>
-                Launch Workspace <ArrowRight size={14} />
+              <button
+                type="button"
+                onClick={() => setStep(1)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <ArrowLeft size={14} /> Back
               </button>
+              <button type="button" className="fp-control-primary fp-cta-solid" disabled={!projectName.trim()} onClick={() => setStep(3)}>
+                Continue to License Lock <ArrowRight size={14} />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="fp-onboarding-step">
+            <h2 id="fp-onboarding-title">Enterprise Ed25519 Deployment Lock</h2>
+            <CorporateLicensingConsole
+              embeddedInModal
+              defaultOrganization={projectName.trim()}
+              defaultTenantId={userId}
+              onVerificationChange={setLicenseSnapshot}
+            />
+            <div className="fp-onboarding-actions flex-wrap">
+              <button
+                type="button"
+                onClick={() => setStep(2)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <ArrowLeft size={14} /> Back
+              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={finishFreeCore}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <Lock size={12} aria-hidden="true" />
+                  Continue in Free Core (Hooks Locked)
+                </button>
+                <button
+                  type="button"
+                  className="fp-control-primary fp-cta-solid"
+                  disabled={!enterpriseHooksUnlocked}
+                  onClick={finishEnterprise}
+                >
+                  <ShieldCheck size={14} aria-hidden="true" />
+                  Launch Enterprise Workspace
+                </button>
+              </div>
             </div>
           </div>
         )}

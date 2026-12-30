@@ -13,6 +13,7 @@ type Config struct {
 	SupabaseAnonKey     string
 	StripeWebhookSecret string
 	LicensePublicKey    string
+	RevokedLicenseIDs   string
 	BillingAdminToken   string
 }
 
@@ -35,6 +36,7 @@ func Load() Config {
 		),
 		StripeWebhookSecret: getEnv("STRIPE_WEBHOOK_SECRET", ""),
 		LicensePublicKey:    getEnv("FAULTPLANE_LICENSE_PUBLIC_KEY", ""),
+		RevokedLicenseIDs:   getEnv("FAULTPLANE_REVOKED_LICENSE_IDS", ""),
 		BillingAdminToken:   getEnv("FAULTPLANE_BILLING_ADMIN_TOKEN", ""),
 	}
 }

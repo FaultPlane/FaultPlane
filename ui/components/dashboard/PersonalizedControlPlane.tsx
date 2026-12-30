@@ -18,6 +18,8 @@ import LiveTelemetryChart from "@/components/dashboard/LiveTelemetryChart";
 import { useRuntimeStatus } from "@/lib/useRuntimeStatus";
 import type { RuntimeEvent } from "@/lib/runtimeStatus";
 import OnboardingFlow from "@/components/OnboardingFlow";
+import CorporateLicensingConsole from "@/components/onboarding/CorporateLicensingConsole";
+import { Lock } from "lucide-react";
 import {
   workspaceChangeEvent,
   workspaceStorageKey,
@@ -295,6 +297,8 @@ export default function PersonalizedControlPlane({
   const [simulationLatencyMs, setSimulationLatencyMs] = useState<number | null>(null);
   const [simulationError, setSimulationError] = useState("");
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [licensingConsoleOpen, setLicensingConsoleOpen] = useState(false);
+  const [enterpriseHooksUnlocked, setEnterpriseHooksUnlocked] = useState(false);
   const simulationTimer = useRef<number | null>(null);
   const metrics = status.connected ? status.metrics : null;
   const apiKeyForSnippets = runtimeKey || "fp_live_<generate-a-key>";
@@ -478,14 +482,25 @@ export default function PersonalizedControlPlane({
               <span className="fp-bento-eyebrow">FIRST-TIME SETUP · FREE CORE</span>
               <h2>Connect your first runtime in 3 steps</h2>
             </div>
-            <button
-              type="button"
-              className="fp-secondary-button"
-              onClick={dismissQuickStart}
-              aria-label="Dismiss quick-start guide"
-            >
-              Dismiss
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="fp-secondary-button inline-flex items-center gap-1.5"
+                onClick={() => setLicensingConsoleOpen((prev) => !prev)}
+                aria-expanded={licensingConsoleOpen}
+              >
+                <Lock size={12} aria-hidden="true" />
+                {licensingConsoleOpen ? "Hide Licensing Console" : "Verify Corporate Ed25519 License"}
+              </button>
+              <button
+                type="button"
+                className="fp-secondary-button"
+                onClick={dismissQuickStart}
+                aria-label="Dismiss quick-start guide"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
           <ol className="fp-onboarding-steps">
             <li>
@@ -507,8 +522,22 @@ export default function PersonalizedControlPlane({
               </Link>
             </li>
           </ol>
-          <p className="fp-onboarding-foot">
-            FaultPlane Core includes local failover, ring-buffer checkpoints, and CLI diagnostics.{" "}
+          {licensingConsoleOpen && (
+            <div className="mt-4 border-t border-zinc-200 pt-4 dark:border-slate-800">
+              <CorporateLicensingConsole
+                defaultOrganization={workspaceName}
+                defaultTenantId={initialUser.id}
+                onVerificationChange={(snap) =>
+                  setEnterpriseHooksUnlocked(
+                    Boolean(snap?.license.verified && snap?.data_plane.hooks_initialized),
+                  )
+                }
+              />
+            </div>
+          )}
+          <p className="fp-onboarding-foot mt-3">
+            FaultPlane Core includes local failover, ring-buffer checkpoints, and CLI diagnostics
+            {enterpriseHooksUnlocked ? " — Corporate Ed25519 hooks unlocked." : "."}{" "}
             <Link href="/pro">Explore Shield™ Pro</Link> for multi-node GPU cluster failover and eBPF protection.
           </p>
         </section>

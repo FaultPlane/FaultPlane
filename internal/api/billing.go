@@ -248,8 +248,10 @@ func BillingLicenseVerifyHandler(meter *billing.Meter) http.Handler {
 		if err != nil {
 			httpStatus := http.StatusUnauthorized
 			switch {
-			case errors.Is(err, billing.ErrLicenseMalformed):
+			case errors.Is(err, billing.ErrLicenseMalformed), errors.Is(err, billing.ErrLicenseRegistrationMismatch):
 				httpStatus = http.StatusBadRequest
+			case errors.Is(err, billing.ErrLicenseRevoked):
+				httpStatus = http.StatusForbidden
 			case errors.Is(err, billing.ErrLicenseIssuerUnconfigured):
 				httpStatus = http.StatusServiceUnavailable
 			}

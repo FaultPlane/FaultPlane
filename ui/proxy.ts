@@ -39,6 +39,7 @@ const LOCAL_DEVELOPMENT_PATHS = new Set([
   '/api/billing/ledger',
   '/api/billing/action',
   '/api/billing/stripe',
+  '/api/onboarding/license',
   '/api/resources',
   '/api/auth/session',
   '/api/auth/sign-out',

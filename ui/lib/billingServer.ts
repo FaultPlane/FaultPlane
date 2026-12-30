@@ -10,30 +10,57 @@ export type BillingBridgeContext =
   | { authorized: true; daemonOrigin: string | null; isLocal: boolean }
   | { authorized: false; response: NextResponse };
 
+function isLoopbackAddress(raw: string): boolean {
+  const cleaned = raw.trim().replace(/^\[|\]$/g, "");
+  return (
+    cleaned === "127.0.0.1" ||
+    cleaned === "::1" ||
+    cleaned === "::ffff:127.0.0.1" ||
+    cleaned === "localhost"
+  );
+}
+
 function isLoopbackOriginValue(raw: string): boolean {
   try {
     const parsed = new URL(raw);
     return (
       (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
+      (parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]" ||
+        parsed.hostname === "::1" ||
+        parsed.hostname === "0.0.0.0")
     );
   } catch {
     return false;
   }
 }
 
-function hasForwardingHeaders(request: Request): boolean {
-  return (
-    request.headers.has("x-forwarded-for") ||
-    request.headers.has("x-forwarded-host") ||
-    request.headers.has("x-real-ip") ||
-    request.headers.has("forwarded")
-  );
+function hasUntrustedForwardingHeaders(request: Request): boolean {
+  const xff = request.headers.get("x-forwarded-for");
+  if (xff) {
+    const hops = xff.split(",").map((h) => h.trim()).filter(Boolean);
+    if (hops.length === 0 || hops.some((hop) => !isLoopbackAddress(hop))) {
+      return true;
+    }
+  }
+  const xRealIp = request.headers.get("x-real-ip");
+  if (xRealIp && !isLoopbackAddress(xRealIp)) {
+    return true;
+  }
+  const xfh = request.headers.get("x-forwarded-host");
+  if (xfh && !isLocalDevelopmentHost(xfh)) {
+    return true;
+  }
+  if (request.headers.has("forwarded")) {
+    return true;
+  }
+  return false;
 }
 
 function isTrustedLoopbackDevRequest(request: Request): boolean {
   if (process.env.NODE_ENV !== "development") return false;
-  if (hasForwardingHeaders(request)) return false;
+  if (hasUntrustedForwardingHeaders(request)) return false;
 
   const requestHost = request.headers.get("host");
   if (!isLocalDevelopmentHost(requestHost) || !isLoopbackOriginValue(request.url)) {

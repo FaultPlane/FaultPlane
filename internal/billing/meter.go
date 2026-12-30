@@ -151,6 +151,7 @@ type Meter struct {
 type MeterConfig struct {
 	StripeWebhookSecret string
 	LicensePublicKeyHex string
+	RevokedLicenseIDs   string
 }
 
 // NewMeter creates a zero-initialized consumption meter without a pinned license public key.
@@ -164,7 +165,7 @@ func NewMeter(stripeWebhookSecret string) *Meter {
 func NewMeterWithConfig(cfg MeterConfig) *Meter {
 	m := &Meter{
 		tenants:       make(map[string]*TenantCounters),
-		license:       NewLicenseVerifierWithPublicKey(cfg.LicensePublicKeyHex),
+		license:       NewLicenseVerifierWithConfig(cfg.LicensePublicKeyHex, cfg.RevokedLicenseIDs),
 		stripe:        NewStripeWebhookProcessor(cfg.StripeWebhookSecret),
 		hardwareTrack: "Unreported (Host CPU profile pending)",
 	}
