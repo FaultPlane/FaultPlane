@@ -69,7 +69,7 @@ func TestTelemetryMiddlewarePopulatesComponentAndOperationAttributes(t *testing.
 		t.Fatalf("expected 200 after failover, got %d", rec.Code)
 	}
 
-	events := store.List(10)
+	events := store.Snapshot()
 	if len(events) < 2 {
 		t.Fatalf("expected at least 2 telemetry events, got %d", len(events))
 	}
