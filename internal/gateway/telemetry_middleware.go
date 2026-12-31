@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,31 @@ type meterRequestState struct {
 	tenantID        string
 	reservedLoops   uint64
 	committedMasked uint64
+	componentName   string
+	operationName   string
+}
+
+func (s *meterRequestState) setTraceAttributes(componentName, operationName string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if componentName != "" {
+		s.componentName = componentName
+	}
+	if operationName != "" {
+		s.operationName = operationName
+	}
+	s.mu.Unlock()
+}
+
+func (s *meterRequestState) getTraceAttributes() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.componentName, s.operationName
 }
 
 func (s *meterRequestState) setTenantID(id string) {
@@ -201,13 +227,22 @@ func TelemetryMiddlewareWithMeter(
 		}
 		collector.RecordRequest()
 
+		defaultComponent := ResolveComponentName(getProxyEnv(
+			"OLLAMA_BASE_URL",
+			getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
+		))
+		defaultOperation := ResolveOperationName(r)
+		reqState.setTraceAttributes(defaultComponent, defaultOperation)
+
 		if store != nil {
 			store.Add(api.TelemetryEvent{
 				Type:      "request",
 				Timestamp: time.Now().UTC(),
 				Metadata: map[string]string{
-					"method": r.Method,
-					"path":   r.URL.Path,
+					"method":         r.Method,
+					"path":           r.URL.Path,
+					"component_name": defaultComponent,
+					"operation_name": defaultOperation,
 				},
 			})
 		}
@@ -248,17 +283,63 @@ func TelemetryMiddlewareWithMeter(
 		collector.RecordRequestLatency(time.Since(start))
 
 		if store != nil {
+			componentName, operationName := reqState.getTraceAttributes()
+			if componentName == "" {
+				componentName = defaultComponent
+			}
+			if operationName == "" {
+				operationName = defaultOperation
+			}
 			store.Add(api.TelemetryEvent{
 				Type:      "request_complete",
 				Timestamp: time.Now().UTC(),
 				Value:     float64(time.Since(start).Microseconds()) / 1000,
 				Metadata: map[string]string{
-					"method": r.Method,
-					"path":   r.URL.Path,
+					"method":         r.Method,
+					"path":           r.URL.Path,
+					"component_name": componentName,
+					"operation_name": operationName,
 				},
 			})
 		}
 	})
+}
+
+// ResolveComponentName derives a provider/component identifier from an upstream URL.
+func ResolveComponentName(upstreamURL string) string {
+	lower := strings.ToLower(strings.TrimSpace(upstreamURL))
+	switch {
+	case strings.Contains(lower, "openai"):
+		return "openai"
+	case strings.Contains(lower, "anthropic"):
+		return "anthropic"
+	case strings.Contains(lower, "ollama") || strings.Contains(lower, ":11434"):
+		return "ollama"
+	}
+	if parsed, err := url.Parse(upstreamURL); err == nil && parsed.Hostname() != "" {
+		return parsed.Hostname()
+	}
+	return "gateway"
+}
+
+// ResolveOperationName derives a canonical operation name from an incoming HTTP request.
+func ResolveOperationName(r *http.Request) string {
+	if r == nil {
+		return "http.unknown"
+	}
+	switch r.URL.Path {
+	case "/v1/chat/completions":
+		if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+			return "chat.completions.stream"
+		}
+		return "chat.completions.sync"
+	case "/api/recover":
+		return "failover.recover"
+	case "/api/checkpoint":
+		return "checkpoint.create"
+	default:
+		return "http." + strings.ToLower(r.Method)
+	}
 }
 
 func isBillingRoute(path string) bool {

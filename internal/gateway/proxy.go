@@ -147,6 +147,19 @@ func (p *chatCompletionsProxy) ServeHTTP(
 		}
 	}()
 
+	if reqState := meterRequestStateFromContext(r.Context()); reqState != nil {
+		upstreamUsed := p.primaryURL
+		opName := "chat.completions.sync"
+		if strings.Contains(string(body), `"stream":true`) || strings.Contains(string(body), `"stream": true`) {
+			opName = "chat.completions.stream"
+		}
+		if failedOver {
+			upstreamUsed = p.backupURL
+			opName = "failover.backup_switch"
+		}
+		reqState.setTraceAttributes(ResolveComponentName(upstreamUsed), opName)
+	}
+
 	if p.meter != nil {
 		tenantID := p.resolveAuthenticatedTenant(r)
 		reqState := meterRequestStateFromContext(r.Context())
