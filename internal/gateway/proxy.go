@@ -34,10 +34,6 @@ func newChatCompletionsProxy() http.Handler {
 	return newChatCompletionsProxyWithDependencies(nil, nil, nil)
 }
 
-func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier auth.TokenVerifier) http.Handler {
-	return newChatCompletionsProxyWithDependencies(meter, verifier, nil)
-}
-
 func newChatCompletionsProxyWithDependencies(
 	meter *billing.Meter,
 	verifier auth.TokenVerifier,

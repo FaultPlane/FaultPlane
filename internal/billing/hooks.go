@@ -125,19 +125,6 @@ func (c *DataPlaneHookController) kernelHooksCountLocked() int {
 	return c.kernelHookCountFn()
 }
 
-func (c *DataPlaneHookController) kernelHooksCount() int {
-	if c == nil {
-		return 0
-	}
-	c.mu.Lock()
-	fn := c.kernelHookCountFn
-	c.mu.Unlock()
-	if fn == nil {
-		return 0
-	}
-	return fn()
-}
-
 func (c *DataPlaneHookController) buildHookDescriptors(initialized bool, lockReason string) []SubKernelHookDescriptor {
 	ebpfNote := "Requires Linux kernel eBPF runtime; control gate enforces Ed25519 lock before hook attach."
 	if runtime.GOOS == "linux" {
