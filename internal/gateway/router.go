@@ -19,8 +19,9 @@ import (
 )
 
 type Router struct {
-	mux   *http.ServeMux
-	meter *billing.Meter
+	mux      *http.ServeMux
+	meter    *billing.Meter
+	hookCtrl *billing.DataPlaneHookController
 }
 
 func NewRouter(
@@ -84,20 +85,71 @@ func NewRouterWithEngineAndVerifier(
 	engine *RoutingEngine,
 	verifier auth.TokenVerifier,
 ) http.Handler {
+	return NewRouterWithDependencies(
+		registry,
+		collector,
+		workerStore,
+		telemetryStore,
+		kernelMonitor,
+		topologyController,
+		controller,
+		smartRuntime,
+		engine,
+		verifier,
+		nil,
+		nil,
+	)
+}
+
+// NewRouterWithDependencies wires the HTTP gateway router alongside shared runtime
+// billing metering and sub-kernel hook lock controllers owned by the daemon manager.
+func NewRouterWithDependencies(
+	registry *telemetry.Registry,
+	collector *telemetry.Collector,
+	workerStore *api.WorkerStore,
+	telemetryStore *api.TelemetryStore,
+	kernelMonitor *kernel.Monitor,
+	topologyController *control.TopologyController,
+	controller *control.Controller,
+	smartRuntime *smart.Runtime,
+	engine *RoutingEngine,
+	verifier auth.TokenVerifier,
+	meter *billing.Meter,
+	hookCtrl *billing.DataPlaneHookController,
+) http.Handler {
 	cfg := config.Load()
-	meter := billing.NewMeterWithConfig(billing.MeterConfig{
-		StripeWebhookSecret: cfg.StripeWebhookSecret,
-		LicensePublicKeyHex: cfg.LicensePublicKey,
-	})
 	if engine == nil {
 		engine = NewRoutingEngine()
+	}
+	if meter == nil {
+		meter = billing.NewMeterWithConfig(billing.MeterConfig{
+			StripeWebhookSecret: cfg.StripeWebhookSecret,
+			LicensePublicKeyHex: cfg.LicensePublicKey,
+			RevokedLicenseIDs:   cfg.RevokedLicenseIDs,
+		})
 	}
 	profile := engine.Profile()
 	meter.SetHardwareProfile(string(profile.ActiveTrack), profile.HasAVX512F)
 
+	var kernelHookCountFn func() int
+	if kernelMonitor != nil {
+		kernelHookCountFn = func() int {
+			if kernelMonitor.Status() != "ACTIVE" {
+				return 0
+			}
+			return len(kernelMonitor.Hooks())
+		}
+	}
+	if hookCtrl == nil {
+		hookCtrl = billing.NewDataPlaneHookController(kernelHookCountFn)
+	} else if kernelHookCountFn != nil {
+		hookCtrl.SetKernelHookCountFn(kernelHookCountFn)
+	}
+
 	r := &Router{
-		mux:   http.NewServeMux(),
-		meter: meter,
+		mux:      http.NewServeMux(),
+		meter:    meter,
+		hookCtrl: hookCtrl,
 	}
 
 	r.registerRoutes(
@@ -138,7 +190,7 @@ func (r *Router) registerRoutes(
 	// OpenAI-compatible Ollama chat completions proxy.
 	r.mux.Handle(
 		"/v1/chat/completions",
-		newChatCompletionsProxyWithMeterAndVerifier(r.meter, verifier),
+		newChatCompletionsProxyWithDependencies(r.meter, verifier, r.hookCtrl),
 	)
 
 	r.mux.HandleFunc(
@@ -205,6 +257,26 @@ func (r *Router) registerRoutes(
 	r.mux.Handle(
 		"/api/billing/license/verify",
 		requireBillingAccess(verifier, billingAdminToken, true, api.BillingLicenseVerifyHandler(r.meter)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/status",
+		requireBillingAccess(verifier, billingAdminToken, false, api.OnboardingLicenseStatusHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/verify",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingLicenseVerifyHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/hooks/initialize",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingHooksInitializeHandler(r.meter, r.hookCtrl)),
+	)
+
+	r.mux.Handle(
+		"/api/onboarding/license/revoke",
+		requireBillingAccess(verifier, billingAdminToken, true, api.OnboardingLicenseRevokeHandler(r.meter, r.hookCtrl)),
 	)
 
 	r.mux.Handle(
@@ -278,9 +350,35 @@ func (r *Router) registerRoutes(
 
 		r.mux.Handle(
 			"/api/recover",
-			auth.RequireSupabaseUser(verifier, withAuthenticatedTenant(http.HandlerFunc(api.RecoverHandler(controller, telemetryStore)))),
+			auth.RequireSupabaseUser(
+				verifier,
+				withEnterpriseHookGate(
+					r.meter,
+					r.hookCtrl,
+					withAuthenticatedTenant(http.HandlerFunc(api.RecoverHandler(controller, telemetryStore))),
+				),
+			),
 		)
 	}
+}
+
+func withEnterpriseHookGate(
+	meter *billing.Meter,
+	hookCtrl *billing.DataPlaneHookController,
+	next http.Handler,
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hookCtrl != nil && meter != nil && meter.License() != nil &&
+			meter.License().Status().IssuerKeyConfigured && !hookCtrl.HooksActive() {
+			http.Error(
+				w,
+				"enterprise deployment lock active: verify corporate Ed25519 license and initialize sub-kernel hooks before recovery",
+				http.StatusForbidden,
+			)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withAuthenticatedTenant(next http.Handler) http.Handler {

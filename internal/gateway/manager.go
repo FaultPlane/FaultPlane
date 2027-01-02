@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/devloperdevesh/FaultPlane/internal/api"
+	"github.com/devloperdevesh/FaultPlane/internal/auth"
+	"github.com/devloperdevesh/FaultPlane/internal/billing"
 	"github.com/devloperdevesh/FaultPlane/internal/config"
 	"github.com/devloperdevesh/FaultPlane/internal/control"
 	"github.com/devloperdevesh/FaultPlane/internal/kernel"
@@ -24,6 +26,8 @@ type Manager struct {
 	controller     *control.Controller
 	smartRuntime   *smart.Runtime
 	routingEngine  *RoutingEngine
+	meter          *billing.Meter
+	hookCtrl       *billing.DataPlaneHookController
 	config         config.Config
 }
 
@@ -34,8 +38,18 @@ func New(
 	controller *control.Controller,
 	smartRuntime *smart.Runtime,
 ) *Manager {
+	cfg := config.Load()
 	events := api.NewTelemetryStore()
 	engine := NewRoutingEngine()
+	meter := billing.NewMeterWithConfig(billing.MeterConfig{
+		StripeWebhookSecret: cfg.StripeWebhookSecret,
+		LicensePublicKeyHex: cfg.LicensePublicKey,
+		RevokedLicenseIDs:   cfg.RevokedLicenseIDs,
+	})
+	profile := engine.Profile()
+	meter.SetHardwareProfile(string(profile.ActiveTrack), profile.HasAVX512F)
+	hookCtrl := billing.NewDataPlaneHookController(nil)
+
 	return &Manager{
 		logger:         logger,
 		registry:       registry,
@@ -46,12 +60,22 @@ func New(
 		controller:     controller,
 		smartRuntime:   smartRuntime,
 		routingEngine:  engine,
-		config:         config.Load(),
+		meter:          meter,
+		hookCtrl:       hookCtrl,
+		config:         cfg,
 	}
 }
 
 func (m *Manager) RoutingEngine() *RoutingEngine {
 	return m.routingEngine
+}
+
+func (m *Manager) Meter() *billing.Meter {
+	return m.meter
+}
+
+func (m *Manager) HookController() *billing.DataPlaneHookController {
+	return m.hookCtrl
 }
 
 func (m *Manager) Registry() *telemetry.Registry {
@@ -99,7 +123,7 @@ func (m *Manager) start(
 		"parallel_lanes", m.routingEngine.Profile().ParallelLanes,
 	)
 
-	handler := NewRouterWithEngine(
+	handler := NewRouterWithDependencies(
 		m.registry,
 		m.collector,
 		m.workerStore,
@@ -109,6 +133,9 @@ func (m *Manager) start(
 		m.controller,
 		m.smartRuntime,
 		m.routingEngine,
+		auth.NewSupabaseTokenVerifier(m.config.SupabaseURL, m.config.SupabaseAnonKey),
+		m.meter,
+		m.hookCtrl,
 	)
 
 	server := NewServer(handler, m.config)

@@ -29,8 +29,10 @@ type Monitor struct {
 	mu      sync.RWMutex
 	running bool
 
-	events chan KernelEvent
-	cancel context.CancelFunc
+	events  chan KernelEvent
+	cancel  context.CancelFunc
+	done    chan struct{}
+	loopSeq uint64
 }
 
 func NewMonitor(logger *slog.Logger) *Monitor {
@@ -49,21 +51,31 @@ func (m *Monitor) Start(ctx context.Context) error {
 	}
 
 	monitorCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	m.loopSeq++
+	seq := m.loopSeq
 	m.cancel = cancel
+	m.done = done
 	m.running = true
 
-	go m.loop(monitorCtx)
+	go m.loop(monitorCtx, seq, done)
 
 	m.logger.Info("kernel eBPF monitor started")
 
 	return nil
 }
 
-func (m *Monitor) loop(ctx context.Context) {
+func (m *Monitor) loop(ctx context.Context, seq uint64, done chan struct{}) {
 	defer func() {
 		m.mu.Lock()
-		m.running = false
+		if m.loopSeq == seq {
+			m.running = false
+			if m.done == done {
+				m.done = nil
+			}
+		}
 		m.mu.Unlock()
+		close(done)
 
 		m.logger.Info("kernel eBPF monitor stopped")
 	}()
@@ -96,18 +108,27 @@ func (m *Monitor) Events() <-chan KernelEvent {
 }
 
 func (m *Monitor) Hooks() []HookStatus {
+	m.mu.RLock()
+	running := m.running
+	m.mu.RUnlock()
+
+	status := "STOPPED"
+	if running {
+		status = "ACTIVE"
+	}
+
 	return []HookStatus{
 		{
 			Name:   "XDP Ingress Hook",
-			Status: "ACTIVE",
+			Status: status,
 		},
 		{
 			Name:   "TC Socket Monitor",
-			Status: "ACTIVE",
+			Status: status,
 		},
 		{
 			Name:   "Kprobe Tracepoint",
-			Status: "ACTIVE",
+			Status: status,
 		},
 	}
 }
@@ -125,10 +146,15 @@ func (m *Monitor) Status() string {
 
 func (m *Monitor) Stop() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	cancel := m.cancel
+	done := m.done
+	m.cancel = nil
+	m.mu.Unlock()
 
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }

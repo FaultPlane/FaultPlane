@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowUpRight,
@@ -18,6 +18,9 @@ import LiveTelemetryChart from "@/components/dashboard/LiveTelemetryChart";
 import { useRuntimeStatus } from "@/lib/useRuntimeStatus";
 import type { RuntimeEvent } from "@/lib/runtimeStatus";
 import OnboardingFlow from "@/components/OnboardingFlow";
+import CorporateLicensingConsole from "@/components/onboarding/CorporateLicensingConsole";
+import type { OnboardingLicenseSnapshot } from "@/lib/onboardingLicenseTypes";
+import { Lock } from "lucide-react";
 import {
   workspaceChangeEvent,
   workspaceStorageKey,
@@ -295,8 +298,73 @@ export default function PersonalizedControlPlane({
   const [simulationLatencyMs, setSimulationLatencyMs] = useState<number | null>(null);
   const [simulationError, setSimulationError] = useState("");
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [licensingConsoleOpen, setLicensingConsoleOpen] = useState(false);
+  const [licenseSnapshot, setLicenseSnapshot] = useState<OnboardingLicenseSnapshot | null>(null);
+  const licenseSeqRef = useRef(0);
+  const licenseAbortRef = useRef<AbortController | null>(null);
+  const handleLicensingVerificationChange = useCallback(
+    (snap: OnboardingLicenseSnapshot | null) => {
+      licenseSeqRef.current += 1;
+      licenseAbortRef.current?.abort();
+      setLicenseSnapshot(snap);
+    },
+    [],
+  );
   const simulationTimer = useRef<number | null>(null);
   const metrics = status.connected ? status.metrics : null;
+  const effectiveLicenseSnapshot = status.connected ? licenseSnapshot : null;
+  const enterpriseHooksUnlocked = Boolean(
+    effectiveLicenseSnapshot?.license.verified &&
+      effectiveLicenseSnapshot?.data_plane.hooks_initialized &&
+      (effectiveLicenseSnapshot.license.organization ?? "").trim().toLowerCase() ===
+        workspaceName.trim().toLowerCase() &&
+      (effectiveLicenseSnapshot.license.tenant_id ?? "").trim() === initialUser.id.trim(),
+  );
+
+  useEffect(() => {
+    if (!status.connected) return;
+    let active = true;
+
+    async function syncLicenseLockStatus() {
+      licenseAbortRef.current?.abort();
+      const controller = new AbortController();
+      licenseAbortRef.current = controller;
+      const seq = ++licenseSeqRef.current;
+
+      try {
+        const res = await fetch("/api/onboarding/license", {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (!active || seq !== licenseSeqRef.current) return;
+        if (!res.ok) {
+          setLicenseSnapshot(null);
+          return;
+        }
+        const data = (await res.json()) as {
+          connected?: boolean;
+          snapshot?: OnboardingLicenseSnapshot | null;
+        };
+        if (!active || seq !== licenseSeqRef.current) return;
+        setLicenseSnapshot(data.connected && data.snapshot ? data.snapshot : null);
+      } catch {
+        if (!active || controller.signal.aborted || seq !== licenseSeqRef.current) return;
+        setLicenseSnapshot(null);
+      }
+    }
+
+    void syncLicenseLockStatus();
+    const interval = window.setInterval(() => {
+      void syncLicenseLockStatus();
+    }, 5000);
+
+    return () => {
+      active = false;
+      licenseAbortRef.current?.abort();
+      window.clearInterval(interval);
+    };
+  }, [status.connected]);
   const apiKeyForSnippets = runtimeKey || "fp_live_<generate-a-key>";
   const activeIntegration = STACK_INTEGRATIONS[activeFramework];
 
@@ -507,12 +575,43 @@ export default function PersonalizedControlPlane({
               </Link>
             </li>
           </ol>
-          <p className="fp-onboarding-foot">
+          <p className="fp-onboarding-foot mt-3">
             FaultPlane Core includes local failover, ring-buffer checkpoints, and CLI diagnostics.{" "}
             <Link href="/pro">Explore Shield™ Pro</Link> for multi-node GPU cluster failover and eBPF protection.
           </p>
         </section>
       )}
+
+      <section className="fp-onboarding-card" aria-label="Enterprise Ed25519 licensing lock">
+        <div className="fp-onboarding-head">
+          <div>
+            <span className="fp-bento-eyebrow">ENTERPRISE DEPLOYMENT LOCK</span>
+            <h2>
+              {enterpriseHooksUnlocked
+                ? "Corporate Ed25519 license verified — sub-kernel hooks active"
+                : "Verify corporate Ed25519 key before enabling sub-kernel hooks"}
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="fp-secondary-button inline-flex items-center gap-1.5"
+            onClick={() => setLicensingConsoleOpen((prev) => !prev)}
+            aria-expanded={licensingConsoleOpen}
+          >
+            <Lock size={12} aria-hidden="true" />
+            {licensingConsoleOpen ? "Hide Licensing Console" : "Verify Corporate Ed25519 License"}
+          </button>
+        </div>
+        {licensingConsoleOpen && (
+          <div className="mt-4 border-t border-zinc-200 pt-4 dark:border-slate-800">
+            <CorporateLicensingConsole
+              defaultOrganization={workspaceName}
+              defaultTenantId={initialUser.id}
+              onVerificationChange={handleLicensingVerificationChange}
+            />
+          </div>
+        )}
+      </section>
 
       <section className="fp-command-strip grid grid-cols-1 gap-3 md:grid-cols-2" aria-label="Local runtime commands">
         <div className="fp-command-item p-3.5">

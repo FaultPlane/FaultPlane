@@ -2,7 +2,10 @@ version: "3.8"
 
 services:
   faultplane-daemon:
-    image: faultplane/kmaskd:v1.4.2-hardened
+    build:
+      context: ../..
+      dockerfile: deployments/daemon/Dockerfile
+    image: ${FAULTPLANE_DAEMON_IMAGE:-faultplane/kmaskd:v1.5.0-licensed}
     container_name: faultplane_kmaskd_core
     privileged: true
     network_mode: "host"
@@ -18,6 +21,7 @@ services:
       FAULTPLANE_SUPABASE_ANON_KEY: ${FAULTPLANE_SUPABASE_ANON_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       FAULTPLANE_LICENSE_PUBLIC_KEY: ${FAULTPLANE_LICENSE_PUBLIC_KEY:-}
+      FAULTPLANE_REVOKED_LICENSE_IDS: ${FAULTPLANE_REVOKED_LICENSE_IDS:-}
       FAULTPLANE_BILLING_ADMIN_TOKEN: ${FAULTPLANE_BILLING_ADMIN_TOKEN:-}
       LOG_PATH: /var/log/faultplane/faultplane_traction_audit.log
     restart: always

@@ -262,7 +262,9 @@ func TelemetryMiddlewareWithMeter(
 }
 
 func isBillingRoute(path string) bool {
-	return path == "/api/billing" || strings.HasPrefix(path, "/api/billing/")
+	return path == "/api/billing" ||
+		strings.HasPrefix(path, "/api/billing/") ||
+		strings.HasPrefix(path, "/api/onboarding/")
 }
 
 func isTelemetryRead(path string) bool {
