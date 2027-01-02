@@ -60,6 +60,14 @@ Install FaultPlane locally (curl -fsSL https://faultplane.io | bash on macOS/Lin
 
 ---
 
+## Simulated Checkpoint Recovery Demo
+
+The built-in `agent_sim` saves a checkpoint, simulates a worker crash, restores the checkpoint, and resumes execution until the workflow completes. This is a simulated workflow recovery, not a demonstration of mid-stream token recovery.
+
+[Watch the 18.4-second terminal demo](https://github.com/user-attachments/assets/6d76ab7e-5f61-443e-83d8-92f2b1eab9f2) · [Repository MP4](./docs/media/failover-demo.mp4)
+
+---
+
 ## Early Adopters, Issue Reports & Pioneers Wall
 
 We are actively onboarding our **first cohort of open-source developers and production pilot teams** to test FaultPlane on real workloads and build verifiable community benchmarks.
