@@ -49,6 +49,60 @@ function extractCallerBillingAdminToken(request: Request): string {
   return "";
 }
 
+function expectedRequestOrigin(request: Request): string | null {
+  try {
+    const parsedUrl = new URL(request.url);
+    const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+    const hostHeader = forwardedHost || request.headers.get("host")?.trim();
+    const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+    const protocol = forwardedProto ? `${forwardedProto}:` : parsedUrl.protocol;
+    if (hostHeader) {
+      return `${protocol}//${hostHeader}`;
+    }
+    return parsedUrl.origin;
+  } catch {
+    return null;
+  }
+}
+
+function hasSameOriginRevokeProtection(request: Request): boolean {
+  const configuredToken = process.env.FAULTPLANE_BILLING_ADMIN_TOKEN?.trim() ?? "";
+  const callerToken = extractCallerBillingAdminToken(request);
+  if (configuredToken && callerToken && timingSafeEqualString(callerToken, configuredToken)) {
+    return true;
+  }
+
+  const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+
+  const expectedOrigin = expectedRequestOrigin(request);
+  if (!expectedOrigin) {
+    return false;
+  }
+
+  const originHeader = request.headers.get("origin")?.trim();
+  if (originHeader) {
+    try {
+      return new URL(originHeader).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+
+  const refererHeader = request.headers.get("referer")?.trim();
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 function isAuthorizedRevokeOperator(
   request: Request,
   auth: Extract<BillingBridgeContext, { authorized: true }>,
@@ -209,6 +263,12 @@ export async function POST(request: Request) {
   }
 
   if (action === "revoke") {
+    if (!hasSameOriginRevokeProtection(request)) {
+      return NextResponse.json(
+        { error: "Same-origin request verification failed for license revocation." },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (!isAuthorizedRevokeOperator(request, auth)) {
       return NextResponse.json(
         { error: "Administrator or operator authorization is required to revoke a corporate license." },

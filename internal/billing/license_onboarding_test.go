@@ -219,19 +219,46 @@ func TestLicenseParsingWildcardRevokeLifecycleAndConcurrency(t *testing.T) {
 	sigHex := hex.EncodeToString(ed25519.Sign(priv, msg))
 
 	var wg sync.WaitGroup
+	var verifiedSuccess atomic.Int32
+	var unexpectedErr atomic.Int32
+	var triggerRevokeOnce sync.Once
+	revokeReady := make(chan struct{})
+
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = raceVerifier.VerifyWithRegistration(raceClaims, sigHex, "Acme AI Corp", "org-acme-prod", "", now, raceMeter)
+			_, verifyErr := raceVerifier.VerifyWithRegistration(
+				raceClaims,
+				sigHex,
+				"Acme AI Corp",
+				"org-acme-prod",
+				"",
+				now,
+				raceMeter,
+			)
+			if verifyErr == nil {
+				verifiedSuccess.Add(1)
+				triggerRevokeOnce.Do(func() { close(revokeReady) })
+			} else if !errors.Is(verifyErr, ErrLicenseRevoked) {
+				unexpectedErr.Add(1)
+			}
 		}()
 	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		<-revokeReady
 		raceVerifier.Revoke("LIC-RACE-01", "Race revoke", raceMeter)
 	}()
 	wg.Wait()
+
+	if unexpectedErr.Load() != 0 {
+		t.Fatalf("unexpected non-revocation error count = %d", unexpectedErr.Load())
+	}
+	if verifiedSuccess.Load() == 0 {
+		t.Fatalf("expected at least one VerifyWithRegistration call to succeed before revocation")
+	}
 
 	finalStatus := raceVerifier.StatusAt(now, raceMeter)
 	if finalStatus.Verified || !finalStatus.Revoked || finalStatus.Status != "REVOKED" {

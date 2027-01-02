@@ -299,17 +299,64 @@ export default function PersonalizedControlPlane({
   const [simulationError, setSimulationError] = useState("");
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [licensingConsoleOpen, setLicensingConsoleOpen] = useState(false);
-  const [enterpriseHooksUnlocked, setEnterpriseHooksUnlocked] = useState(false);
+  const [licenseSnapshot, setLicenseSnapshot] = useState<OnboardingLicenseSnapshot | null>(null);
   const handleLicensingVerificationChange = useCallback(
     (snap: OnboardingLicenseSnapshot | null) => {
-      setEnterpriseHooksUnlocked(
-        Boolean(snap?.license.verified && snap?.data_plane.hooks_initialized),
-      );
+      setLicenseSnapshot(snap);
     },
     [],
   );
   const simulationTimer = useRef<number | null>(null);
   const metrics = status.connected ? status.metrics : null;
+  const effectiveLicenseSnapshot = status.connected ? licenseSnapshot : null;
+  const enterpriseHooksUnlocked = Boolean(
+    effectiveLicenseSnapshot?.license.verified &&
+      effectiveLicenseSnapshot?.data_plane.hooks_initialized &&
+      (effectiveLicenseSnapshot.license.organization ?? "").trim().toLowerCase() ===
+        workspaceName.trim().toLowerCase() &&
+      (effectiveLicenseSnapshot.license.tenant_id ?? "").trim() === initialUser.id.trim(),
+  );
+
+  useEffect(() => {
+    if (!status.connected) return;
+    let active = true;
+    const controller = new AbortController();
+
+    async function syncLicenseLockStatus() {
+      try {
+        const res = await fetch("/api/onboarding/license", {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (!active) return;
+        if (!res.ok) {
+          setLicenseSnapshot(null);
+          return;
+        }
+        const data = (await res.json()) as {
+          connected?: boolean;
+          snapshot?: OnboardingLicenseSnapshot | null;
+        };
+        if (!active) return;
+        setLicenseSnapshot(data.connected && data.snapshot ? data.snapshot : null);
+      } catch {
+        if (!active || controller.signal.aborted) return;
+        setLicenseSnapshot(null);
+      }
+    }
+
+    void syncLicenseLockStatus();
+    const interval = window.setInterval(() => {
+      void syncLicenseLockStatus();
+    }, 5000);
+
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(interval);
+    };
+  }, [status.connected]);
   const apiKeyForSnippets = runtimeKey || "fp_live_<generate-a-key>";
   const activeIntegration = STACK_INTEGRATIONS[activeFramework];
 

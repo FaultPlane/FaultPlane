@@ -638,4 +638,58 @@ describe("CorporateLicensingConsole & Onboarding integration", () => {
 
     expect(getLaunchBtn()?.disabled).toBe(true);
   });
+
+  it("reports hook-initialization abort distinctly from cryptographic verification timeout", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (!init?.method || init.method === "GET") {
+          return Response.json({ connected: true, snapshot: makeLockedSnapshot() });
+        }
+        const parsed = JSON.parse(String(init.body)) as { action: string };
+        if (parsed.action === "verify") {
+          return Response.json(
+            makeLockedSnapshot({
+              license: {
+                verified: true,
+                status: "ACTIVE_VERIFIED",
+                license_id: "LIC-ENT-2026-01",
+                organization: "Acme Enterprise AI",
+                tenant_id: "org-acme-prod",
+              },
+            }),
+          );
+        }
+        if (parsed.action === "initialize_hooks") {
+          throw new DOMException("The operation was aborted", "AbortError");
+        }
+        return Response.json(makeLockedSnapshot());
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <CorporateLicensingConsole
+          defaultOrganization="Acme Enterprise AI"
+          defaultTenantId="org-acme-prod"
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      setInputValue("#fp-console-key-string", makeValidFplicToken());
+    });
+    await act(async () => {
+      clickButton("Verify License & Unlock Hooks");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const alertText = container.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(alertText).toContain("Sub-kernel hook initialization timed out");
+    expect(alertText).not.toContain("Cryptographic verification timed out");
+  });
 });

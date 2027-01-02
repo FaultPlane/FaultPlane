@@ -38,6 +38,25 @@ type PipelinePhase =
   | "error"
   | "timeout";
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      "name" in err &&
+      (err as { name?: unknown }).name === "AbortError",
+  );
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+    return (err as { message: string }).message || fallback;
+  }
+  return fallback;
+}
+
 function getLicenseBadgeMeta(
   snapshot: OnboardingLicenseSnapshot | null,
   phase: PipelinePhase,
@@ -166,7 +185,7 @@ export default function CorporateLicensingConsole({
         if (gen !== requestGenerationRef.current) return;
         syncSnapshot(data);
       } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") return;
+        if (isAbortError(err) || controller.signal.aborted) return;
         if (gen !== requestGenerationRef.current) return;
         syncSnapshot({
           connected: false,
@@ -417,18 +436,28 @@ export default function CorporateLicensingConsole({
         setFeedbackSuccess(
           `Verified ${latestSnapshot.license.organization ?? trimmedOrg} (${latestSnapshot.license.license_id}) and initialized ${latestSnapshot.data_plane.hooks.length} sub-kernel data-plane hooks.`,
         );
+      } catch (initErr) {
+        const timedOut = isAbortError(initErr) || initController.signal.aborted;
+        const msg = timedOut
+          ? "Sub-kernel hook initialization timed out waiting for the Go daemon. Sub-kernel hooks remain locked; retry initialization."
+          : extractErrorMessage(initErr, "Failed to initialize sub-kernel data-plane hooks.");
+        syncSnapshot({ connected: false, snapshot: null, error: msg });
+        setPipelinePhase(timedOut ? "timeout" : "error");
+        setFeedbackCode(timedOut ? "TIMEOUT" : "NETWORK_ERROR");
+        setFeedbackError(msg);
+        if (timedOut) {
+          void fetchStatus();
+        }
       } finally {
         window.clearTimeout(initTimer);
       }
     } catch (err) {
-      const msg =
-        err instanceof Error && err.name === "AbortError"
-          ? "Cryptographic verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked."
-          : err instanceof Error
-            ? err.message
-            : "Failed to complete asynchronous license verification.";
+      const timedOut = isAbortError(err) || verifyController.signal.aborted;
+      const msg = timedOut
+        ? "Cryptographic verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked."
+        : extractErrorMessage(err, "Failed to complete asynchronous license verification.");
       syncSnapshot({ connected: false, snapshot: null, error: msg });
-      if (err instanceof Error && err.name === "AbortError") {
+      if (timedOut) {
         setPipelinePhase("timeout");
         setFeedbackCode("TIMEOUT");
         setFeedbackError(msg);
@@ -515,12 +544,10 @@ export default function CorporateLicensingConsole({
       setPipelinePhase("verified");
       setFeedbackSuccess("Sub-kernel data-plane hooks initialized under verified corporate license.");
     } catch (err) {
-      const timedOut = err instanceof Error && err.name === "AbortError";
+      const timedOut = isAbortError(err) || controller.signal.aborted;
       const msg = timedOut
         ? "Sub-kernel hook initialization timed out waiting for the Go daemon. Hooks remain locked."
-        : err instanceof Error
-          ? err.message
-          : "Could not initialize sub-kernel hooks.";
+        : extractErrorMessage(err, "Could not initialize sub-kernel hooks.");
       syncSnapshot({ connected: false, snapshot: null, error: msg });
       setPipelinePhase(timedOut ? "timeout" : "error");
       setFeedbackCode(timedOut ? "TIMEOUT" : "NETWORK_ERROR");

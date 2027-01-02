@@ -186,16 +186,20 @@ describe("onboarding Ed25519 license BFF route", () => {
     const malformedRevoke = await POST(
       new Request("http://localhost:3000/api/onboarding/license", {
         method: "POST",
-        headers: { host: "localhost:3000", "content-type": "application/json" },
+        headers: {
+          host: "localhost:3000",
+          origin: "http://localhost:3000",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ action: "revoke", payload: null }),
       }),
     );
     expect(malformedRevoke.status).toBe(400);
 
-    // Authenticated non-admin Supabase user gets 403 Forbidden (even if user_metadata claims admin)
+    // Cookie-authenticated operator without same-origin Origin/Referer fails CSRF check (403)
     mocks.requireApiUser.mockResolvedValueOnce({
       authenticated: true,
-      user: makeUser({ user_metadata: { role: "admin" }, app_metadata: { role: "member" } }),
+      user: makeUser({ app_metadata: { role: "operator" } }),
     });
     const fetchMock = vi.fn().mockResolvedValue(
       Response.json({
@@ -205,17 +209,57 @@ describe("onboarding Ed25519 license BFF route", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const forbiddenRevoke = await POST(
+    const missingOriginRevoke = await POST(
       new Request("https://faultplane.vercel.app/api/onboarding/license", {
         method: "POST",
         headers: { host: "faultplane.vercel.app", "content-type": "application/json" },
+        body: JSON.stringify({ action: "revoke", payload: { license_id: "LIC-1" } }),
+      }),
+    );
+    expect(missingOriginRevoke.status).toBe(403);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Cross-site Origin fails CSRF check even for an operator cookie session
+    mocks.requireApiUser.mockResolvedValueOnce({
+      authenticated: true,
+      user: makeUser({ app_metadata: { role: "operator" } }),
+    });
+    const crossSiteRevoke = await POST(
+      new Request("https://faultplane.vercel.app/api/onboarding/license", {
+        method: "POST",
+        headers: {
+          host: "faultplane.vercel.app",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "revoke", payload: { license_id: "LIC-1" } }),
+      }),
+    );
+    expect(crossSiteRevoke.status).toBe(403);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Authenticated non-admin Supabase user gets 403 Forbidden (even if user_metadata claims admin)
+    mocks.requireApiUser.mockResolvedValueOnce({
+      authenticated: true,
+      user: makeUser({ user_metadata: { role: "admin" }, app_metadata: { role: "member" } }),
+    });
+    const forbiddenRevoke = await POST(
+      new Request("https://faultplane.vercel.app/api/onboarding/license", {
+        method: "POST",
+        headers: {
+          host: "faultplane.vercel.app",
+          origin: "https://faultplane.vercel.app",
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ action: "revoke", payload: { license_id: "LIC-1", reason: "test" } }),
       }),
     );
     expect(forbiddenRevoke.status).toBe(403);
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Server-controlled app_metadata operator role succeeds and forwards cleanly
+    // Server-controlled app_metadata operator role with matching same-origin Origin succeeds
     mocks.requireApiUser.mockResolvedValueOnce({
       authenticated: true,
       user: makeUser({ app_metadata: { role: "operator" } }),
@@ -223,7 +267,12 @@ describe("onboarding Ed25519 license BFF route", () => {
     const allowedRevoke = await POST(
       new Request("https://faultplane.vercel.app/api/onboarding/license", {
         method: "POST",
-        headers: { host: "faultplane.vercel.app", "content-type": "application/json" },
+        headers: {
+          host: "faultplane.vercel.app",
+          origin: "https://faultplane.vercel.app",
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ action: "revoke", payload: { license_id: "LIC-1", reason: "rotation" } }),
       }),
     );

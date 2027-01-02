@@ -170,14 +170,13 @@ func (c *DataPlaneHookController) buildHookDescriptors(initialized bool, lockRea
 }
 
 // Snapshot returns current deployment lock and hook initialization state, automatically re-locking
-// if the attached license is unverified, expired, or revoked.
+// if the attached license is unverified, expired, or revoked under lifecycle serialization.
 func (c *DataPlaneHookController) Snapshot(verifier *LicenseVerifier, meter *Meter, now time.Time) DataPlaneHookState {
-	status := LicenseStatus{Status: "UNPROVISIONED_FREE_CORE"}
-	if verifier != nil {
-		status = verifier.StatusAt(now, meter)
-	}
-
 	if c == nil {
+		status := LicenseStatus{Status: "UNPROVISIONED_FREE_CORE"}
+		if verifier != nil {
+			status = verifier.StatusAt(now, meter)
+		}
 		return DataPlaneHookState{
 			DeploymentLocked: true,
 			HooksInitialized: false,
@@ -187,40 +186,39 @@ func (c *DataPlaneHookController) Snapshot(verifier *LicenseVerifier, meter *Met
 		}
 	}
 
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
+	status := LicenseStatus{Status: "UNPROVISIONED_FREE_CORE"}
+	if verifier != nil {
+		status = verifier.StatusAt(now, meter)
+	}
+
+	var detachFn func() error
 	c.mu.Lock()
-	needAutoRelock := c.initialized && !status.Verified
-	if needAutoRelock {
-		c.mu.Unlock()
-		c.lifecycleMu.Lock()
-		// Re-check latest license state under lifecycle serialization before detaching hooks.
-		if verifier != nil {
-			status = verifier.StatusAt(now, meter)
-		}
-		var detachFn func() error
-		c.mu.Lock()
-		if c.initialized && !status.Verified {
-			c.initialized = false
-			c.initializedAt = time.Time{}
-			c.initializedByLicenseID = ""
-			c.lastLockReason = status.Status
-			c.appendEventLocked(HookActivationRecord{
-				Timestamp: now.UTC(),
-				Action:    "AUTO_RELOCK",
-				Outcome:   "LOCKED",
-				LicenseID: status.LicenseID,
-				Reason:    fmt.Sprintf("Sub-kernel hooks re-locked automatically (%s).", status.Status),
-			})
-			detachFn = c.onDetach
-		}
-		c.mu.Unlock()
-		if detachFn != nil {
-			_ = detachFn()
-		}
-		c.lifecycleMu.Unlock()
-		c.mu.Lock()
+	if c.initialized && !status.Verified {
+		c.initialized = false
+		c.initializedAt = time.Time{}
+		c.initializedByLicenseID = ""
+		c.lastLockReason = status.Status
+		c.appendEventLocked(HookActivationRecord{
+			Timestamp: now.UTC(),
+			Action:    "AUTO_RELOCK",
+			Outcome:   "LOCKED",
+			LicenseID: status.LicenseID,
+			Reason:    fmt.Sprintf("Sub-kernel hooks re-locked automatically (%s).", status.Status),
+		})
+		detachFn = c.onDetach
 	} else if !status.Verified {
 		c.lastLockReason = status.Status
 	}
+	c.mu.Unlock()
+
+	if detachFn != nil {
+		_ = detachFn()
+	}
+
+	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	lockReason := ""
