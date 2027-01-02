@@ -300,8 +300,12 @@ export default function PersonalizedControlPlane({
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [licensingConsoleOpen, setLicensingConsoleOpen] = useState(false);
   const [licenseSnapshot, setLicenseSnapshot] = useState<OnboardingLicenseSnapshot | null>(null);
+  const licenseSeqRef = useRef(0);
+  const licenseAbortRef = useRef<AbortController | null>(null);
   const handleLicensingVerificationChange = useCallback(
     (snap: OnboardingLicenseSnapshot | null) => {
+      licenseSeqRef.current += 1;
+      licenseAbortRef.current?.abort();
       setLicenseSnapshot(snap);
     },
     [],
@@ -320,16 +324,20 @@ export default function PersonalizedControlPlane({
   useEffect(() => {
     if (!status.connected) return;
     let active = true;
-    const controller = new AbortController();
 
     async function syncLicenseLockStatus() {
+      licenseAbortRef.current?.abort();
+      const controller = new AbortController();
+      licenseAbortRef.current = controller;
+      const seq = ++licenseSeqRef.current;
+
       try {
         const res = await fetch("/api/onboarding/license", {
           cache: "no-store",
           credentials: "same-origin",
           signal: controller.signal,
         });
-        if (!active) return;
+        if (!active || seq !== licenseSeqRef.current) return;
         if (!res.ok) {
           setLicenseSnapshot(null);
           return;
@@ -338,10 +346,10 @@ export default function PersonalizedControlPlane({
           connected?: boolean;
           snapshot?: OnboardingLicenseSnapshot | null;
         };
-        if (!active) return;
+        if (!active || seq !== licenseSeqRef.current) return;
         setLicenseSnapshot(data.connected && data.snapshot ? data.snapshot : null);
       } catch {
-        if (!active || controller.signal.aborted) return;
+        if (!active || controller.signal.aborted || seq !== licenseSeqRef.current) return;
         setLicenseSnapshot(null);
       }
     }
@@ -353,7 +361,7 @@ export default function PersonalizedControlPlane({
 
     return () => {
       active = false;
-      controller.abort();
+      licenseAbortRef.current?.abort();
       window.clearInterval(interval);
     };
   }, [status.connected]);
