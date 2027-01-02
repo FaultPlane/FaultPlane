@@ -21,8 +21,15 @@ export default function OnboardingFlow({
   const [licenseSnapshot, setLicenseSnapshot] = useState<OnboardingLicenseSnapshot | null>(null);
   const [error, setError] = useState("");
 
+  const hooksInitializedOnDaemon = Boolean(licenseSnapshot?.data_plane.hooks_initialized);
+  const snapshotOrg = (licenseSnapshot?.license.organization ?? "").trim().toLowerCase();
+  const snapshotTenant = (licenseSnapshot?.license.tenant_id ?? "").trim();
+  const matchesCurrentRegistration =
+    Boolean(projectName.trim()) &&
+    snapshotOrg === projectName.trim().toLowerCase() &&
+    snapshotTenant === userId.trim();
   const enterpriseHooksUnlocked = Boolean(
-    licenseSnapshot?.license.verified && licenseSnapshot?.data_plane.hooks_initialized,
+    licenseSnapshot?.license.verified && hooksInitializedOnDaemon && matchesCurrentRegistration,
   );
 
   function complete(workspaceName: string, enterpriseVerified: boolean) {
@@ -131,7 +138,11 @@ export default function OnboardingFlow({
               <span>Project or workspace name</span>
               <input
                 value={projectName}
-                onChange={(event) => setProjectName(event.target.value)}
+                onChange={(event) => {
+                  setProjectName(event.target.value);
+                  setLicenseSnapshot(null);
+                  setError("");
+                }}
                 placeholder="acme.ai or My Agent Stack"
                 autoFocus
               />
@@ -170,7 +181,13 @@ export default function OnboardingFlow({
                 <button
                   type="button"
                   onClick={finishFreeCore}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  disabled={hooksInitializedOnDaemon}
+                  title={
+                    hooksInitializedOnDaemon
+                      ? "Sub-kernel hooks are initialized; revoke the active license before continuing in Free Core (Hooks Locked) mode."
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
                   <Lock size={12} aria-hidden="true" />
                   Continue in Free Core (Hooks Locked)

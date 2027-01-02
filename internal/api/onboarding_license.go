@@ -259,18 +259,18 @@ func OnboardingLicenseRevokeHandler(
 		var req onboardingRevokeRequest
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		if err := decoder.Decode(&req); err != nil {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid revocation request payload"})
 			return
 		}
-		if err := decoder.Decode(&struct{}{}); err != nil && !errors.Is(err, io.EOF) {
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 			writeBillingJSON(w, http.StatusBadRequest, map[string]string{"error": "revocation request must contain one JSON object"})
 			return
 		}
 
 		now := time.Now().UTC()
 		revokedStatus := meter.License().Revoke(req.LicenseID, req.Reason, meter)
-		if hooks != nil {
+		if hooks != nil && !revokedStatus.Verified {
 			hooks.ForceLock("REVOKED", revokedStatus.LicenseID, revokedStatus.Message, now)
 		}
 

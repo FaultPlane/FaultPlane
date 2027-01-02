@@ -96,18 +96,27 @@ func (m *Monitor) Events() <-chan KernelEvent {
 }
 
 func (m *Monitor) Hooks() []HookStatus {
+	m.mu.RLock()
+	running := m.running
+	m.mu.RUnlock()
+
+	status := "STOPPED"
+	if running {
+		status = "ACTIVE"
+	}
+
 	return []HookStatus{
 		{
 			Name:   "XDP Ingress Hook",
-			Status: "ACTIVE",
+			Status: status,
 		},
 		{
 			Name:   "TC Socket Monitor",
-			Status: "ACTIVE",
+			Status: status,
 		},
 		{
 			Name:   "Kprobe Tracepoint",
-			Status: "ACTIVE",
+			Status: status,
 		},
 	}
 }
@@ -131,4 +140,5 @@ func (m *Monitor) Stop() {
 		m.cancel()
 		m.cancel = nil
 	}
+	m.running = false
 }

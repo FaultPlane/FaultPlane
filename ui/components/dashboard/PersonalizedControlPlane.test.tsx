@@ -354,4 +354,87 @@ describe("personalized Control Plane dashboard", () => {
     expect(container.textContent).not.toContain("Connect your first runtime in 3 steps");
     expect(window.localStorage.getItem("fp-quickstart-dismissed")).toBe("true");
   });
+
+  it("exposes the Corporate Ed25519 licensing console even when the Go daemon is connected", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/runtime/status") {
+          return Response.json({
+            connected: true,
+            metrics: {
+              status: "healthy",
+              service: "faultplane",
+              uptime_seconds: 12,
+              active_sessions: 1,
+              checkpoints_total: 0,
+              failovers_total: 0,
+              last_failover_ms: null,
+              failover_ms: null,
+              stream_byte_offset: null,
+              tokens_preserved: 0,
+              worker_status: null,
+              requests: 1,
+              workers: 1,
+              recoveries: 0,
+              latency: 1,
+              cpu: 1,
+              memory: 4,
+              updated_at: "2026-12-30T12:00:00Z",
+            },
+            events: [],
+            workers: [],
+          });
+        }
+        if (String(input).includes("/api/runtime-api-keys")) {
+          return Response.json({ keys: [] });
+        }
+        if (String(input) === "/api/onboarding/license") {
+          return Response.json({
+            connected: true,
+            snapshot: {
+              license: {
+                verified: false,
+                status: "UNPROVISIONED_FREE_CORE",
+                issuer_key_configured: true,
+                verification_mode: "software_ed25519_server_pinned_key",
+                enclave_attested: false,
+                plan_tier: "FaultPlane Free Core",
+                quota_loops: 1_000_000,
+                crypto_engine: "Software Ed25519 (crypto/ed25519 via pkg/crypto)",
+                hardware_fingerprint: "0123456789abcdef",
+                verified_packets: 0,
+                message: "Locked",
+              },
+              data_plane: {
+                deployment_locked: true,
+                hooks_initialized: false,
+                lock_reason: "UNPROVISIONED_FREE_CORE",
+                license_status: "UNPROVISIONED_FREE_CORE",
+                runtime_platform: "linux/amd64",
+                kernel_monitor_hooks: 0,
+                hooks: [],
+                recent_events: [],
+              },
+              observed_at: "2026-12-30T12:00:00Z",
+            },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    await renderControlPlane();
+
+    expect(container.textContent).not.toContain("Connect your first runtime in 3 steps");
+    expect(container.textContent).toContain("Verify Corporate Ed25519 License");
+
+    clickButton("Verify Corporate Ed25519 License");
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("Corporate Licensing Verification Console");
+  });
 });

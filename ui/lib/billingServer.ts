@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { User } from "@supabase/supabase-js";
 import { isLocalDevelopmentHost } from "@/lib/auth/localDevelopment";
 import { requireApiUser } from "@/lib/auth/requireAuth";
 import { getSupabaseConfig } from "@/lib/supabase/config";
@@ -7,7 +8,7 @@ const LOCAL_DAEMON_ORIGIN = "http://127.0.0.1:8080";
 export const BILLING_FETCH_TIMEOUT_MS = 2000;
 
 export type BillingBridgeContext =
-  | { authorized: true; daemonOrigin: string | null; isLocal: boolean }
+  | { authorized: true; daemonOrigin: string | null; isLocal: boolean; user?: User }
   | { authorized: false; response: NextResponse };
 
 function isLoopbackAddress(raw: string): boolean {
@@ -28,8 +29,7 @@ function isLoopbackOriginValue(raw: string): boolean {
       (parsed.hostname === "localhost" ||
         parsed.hostname === "127.0.0.1" ||
         parsed.hostname === "[::1]" ||
-        parsed.hostname === "::1" ||
-        parsed.hostname === "0.0.0.0")
+        parsed.hostname === "::1")
     );
   } catch {
     return false;
@@ -37,20 +37,24 @@ function isLoopbackOriginValue(raw: string): boolean {
 }
 
 function hasUntrustedForwardingHeaders(request: Request): boolean {
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) {
+  if (request.headers.has("x-forwarded-for")) {
+    const xff = request.headers.get("x-forwarded-for") ?? "";
     const hops = xff.split(",").map((h) => h.trim()).filter(Boolean);
     if (hops.length === 0 || hops.some((hop) => !isLoopbackAddress(hop))) {
       return true;
     }
   }
-  const xRealIp = request.headers.get("x-real-ip");
-  if (xRealIp && !isLoopbackAddress(xRealIp)) {
-    return true;
+  if (request.headers.has("x-real-ip")) {
+    const xRealIp = (request.headers.get("x-real-ip") ?? "").trim();
+    if (!xRealIp || !isLoopbackAddress(xRealIp)) {
+      return true;
+    }
   }
-  const xfh = request.headers.get("x-forwarded-host");
-  if (xfh && !isLocalDevelopmentHost(xfh)) {
-    return true;
+  if (request.headers.has("x-forwarded-host")) {
+    const xfh = (request.headers.get("x-forwarded-host") ?? "").trim();
+    if (!xfh || !isLocalDevelopmentHost(xfh)) {
+      return true;
+    }
   }
   if (request.headers.has("forwarded")) {
     return true;
@@ -211,6 +215,7 @@ export async function authorizeBillingBridge(request: Request): Promise<BillingB
       authorized: true,
       daemonOrigin: safeOrigin,
       isLocal: isTrustedLoopbackDevRequest(request),
+      user: authResult.user,
     };
   }
 

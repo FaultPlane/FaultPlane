@@ -53,12 +53,15 @@ type DataPlaneHookState struct {
 // DataPlaneHookController enforces enterprise deployment locks by blocking sub-kernel hook
 // initialization until Ed25519 corporate license verification succeeds, and re-locking on expiry or revocation.
 type DataPlaneHookController struct {
+	lifecycleMu            sync.Mutex
 	mu                     sync.Mutex
 	initialized            bool
 	initializedAt          time.Time
 	initializedByLicenseID string
 	lastLockReason         string
 	kernelHookCountFn      func() int
+	onAttach               func(context.Context) error
+	onDetach               func() error
 	events                 []HookActivationRecord
 }
 
@@ -71,6 +74,43 @@ func NewDataPlaneHookController(kernelHookCountFn func() int) *DataPlaneHookCont
 	}
 }
 
+// SetLifecycleCallbacks registers kernel/runtime attach and detach callbacks executed whenever
+// enterprise sub-kernel hooks transition between locked and unlocked/active states.
+func (c *DataPlaneHookController) SetLifecycleCallbacks(
+	onAttach func(context.Context) error,
+	onDetach func() error,
+) {
+	if c == nil {
+		return
+	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	c.mu.Lock()
+	c.onAttach = onAttach
+	c.onDetach = onDetach
+	c.mu.Unlock()
+}
+
+// SetKernelHookCountFn updates the runtime kernel hook count provider safely.
+func (c *DataPlaneHookController) SetKernelHookCountFn(fn func() int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.kernelHookCountFn = fn
+	c.mu.Unlock()
+}
+
+// HooksActive reports whether enterprise sub-kernel data-plane hooks are currently initialized and unlocked.
+func (c *DataPlaneHookController) HooksActive() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.initialized
+}
+
 func (c *DataPlaneHookController) appendEventLocked(rec HookActivationRecord) {
 	c.events = append([]HookActivationRecord{rec}, c.events...)
 	if len(c.events) > 20 {
@@ -78,11 +118,24 @@ func (c *DataPlaneHookController) appendEventLocked(rec HookActivationRecord) {
 	}
 }
 
-func (c *DataPlaneHookController) kernelHooksCount() int {
+func (c *DataPlaneHookController) kernelHooksCountLocked() int {
 	if c == nil || c.kernelHookCountFn == nil {
 		return 0
 	}
 	return c.kernelHookCountFn()
+}
+
+func (c *DataPlaneHookController) kernelHooksCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	fn := c.kernelHookCountFn
+	c.mu.Unlock()
+	if fn == nil {
+		return 0
+	}
+	return fn()
 }
 
 func (c *DataPlaneHookController) buildHookDescriptors(initialized bool, lockReason string) []SubKernelHookDescriptor {
@@ -148,23 +201,40 @@ func (c *DataPlaneHookController) Snapshot(verifier *LicenseVerifier, meter *Met
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.initialized && !status.Verified {
-		c.initialized = false
-		c.initializedAt = time.Time{}
-		c.initializedByLicenseID = ""
-		c.lastLockReason = status.Status
-		c.appendEventLocked(HookActivationRecord{
-			Timestamp: now.UTC(),
-			Action:    "AUTO_RELOCK",
-			Outcome:   "LOCKED",
-			LicenseID: status.LicenseID,
-			Reason:    fmt.Sprintf("Sub-kernel hooks re-locked automatically (%s).", status.Status),
-		})
+	needAutoRelock := c.initialized && !status.Verified
+	if needAutoRelock {
+		c.mu.Unlock()
+		c.lifecycleMu.Lock()
+		// Re-check latest license state under lifecycle serialization before detaching hooks.
+		if verifier != nil {
+			status = verifier.StatusAt(now, meter)
+		}
+		var detachFn func() error
+		c.mu.Lock()
+		if c.initialized && !status.Verified {
+			c.initialized = false
+			c.initializedAt = time.Time{}
+			c.initializedByLicenseID = ""
+			c.lastLockReason = status.Status
+			c.appendEventLocked(HookActivationRecord{
+				Timestamp: now.UTC(),
+				Action:    "AUTO_RELOCK",
+				Outcome:   "LOCKED",
+				LicenseID: status.LicenseID,
+				Reason:    fmt.Sprintf("Sub-kernel hooks re-locked automatically (%s).", status.Status),
+			})
+			detachFn = c.onDetach
+		}
+		c.mu.Unlock()
+		if detachFn != nil {
+			_ = detachFn()
+		}
+		c.lifecycleMu.Unlock()
+		c.mu.Lock()
 	} else if !status.Verified {
 		c.lastLockReason = status.Status
 	}
+	defer c.mu.Unlock()
 
 	lockReason := ""
 	if !c.initialized {
@@ -185,14 +255,14 @@ func (c *DataPlaneHookController) Snapshot(verifier *LicenseVerifier, meter *Met
 		InitializedByLicenseID: c.initializedByLicenseID,
 		InitializedAt:          c.initializedAt,
 		RuntimePlatform:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		KernelMonitorHooks:     c.kernelHooksCount(),
+		KernelMonitorHooks:     c.kernelHooksCountLocked(),
 		Hooks:                  c.buildHookDescriptors(c.initialized, lockReason),
 		RecentEvents:           events,
 	}
 }
 
 // InitializeHooks asynchronously verifies that an active, non-expired, non-revoked Ed25519
-// license is present before unlocking and initializing sub-kernel data-plane hooks.
+// license is present before unlocking and attaching real kernel/data-plane hooks.
 func (c *DataPlaneHookController) InitializeHooks(
 	ctx context.Context,
 	verifier *LicenseVerifier,
@@ -205,19 +275,25 @@ func (c *DataPlaneHookController) InitializeHooks(
 		}
 	}
 
+	if c == nil {
+		status := LicenseStatus{Status: "UNPROVISIONED_FREE_CORE"}
+		if verifier != nil {
+			status = verifier.StatusAt(now, meter)
+		}
+		return DataPlaneHookState{DeploymentLocked: true, LockReason: status.Status}, ErrDeploymentLocked
+	}
+
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
 	status := LicenseStatus{Status: "UNPROVISIONED_FREE_CORE"}
 	if verifier != nil {
 		status = verifier.StatusAt(now, meter)
 	}
 
-	if c == nil {
-		return DataPlaneHookState{DeploymentLocked: true, LockReason: status.Status}, ErrDeploymentLocked
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if !status.Verified {
+		c.mu.Lock()
+		wasInitialized := c.initialized
 		c.initialized = false
 		c.initializedAt = time.Time{}
 		c.initializedByLicenseID = ""
@@ -229,34 +305,123 @@ func (c *DataPlaneHookController) InitializeHooks(
 			LicenseID: status.LicenseID,
 			Reason:    fmt.Sprintf("Blocked hook initialization: license state is %s.", status.Status),
 		})
+		detachFn := c.onDetach
 		events := make([]HookActivationRecord, len(c.events))
 		copy(events, c.events)
+		hookCount := c.kernelHooksCountLocked()
+		c.mu.Unlock()
+
+		if wasInitialized && detachFn != nil {
+			_ = detachFn()
+		}
+
 		return DataPlaneHookState{
 			DeploymentLocked:   true,
 			HooksInitialized:   false,
-			LockReason:         c.lastLockReason,
+			LockReason:         status.Status,
 			LicenseStatus:      status.Status,
 			RuntimePlatform:    fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-			KernelMonitorHooks: c.kernelHooksCount(),
-			Hooks:              c.buildHookDescriptors(false, c.lastLockReason),
+			KernelMonitorHooks: hookCount,
+			Hooks:              c.buildHookDescriptors(false, status.Status),
 			RecentEvents:       events,
 		}, ErrDeploymentLocked
 	}
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
+			c.mu.Lock()
+			initialized := c.initialized
+			hookCount := c.kernelHooksCountLocked()
+			c.mu.Unlock()
 			return DataPlaneHookState{
-				DeploymentLocked:   !c.initialized,
-				HooksInitialized:   c.initialized,
+				DeploymentLocked:   !initialized,
+				HooksInitialized:   initialized,
 				LockReason:         err.Error(),
 				LicenseStatus:      status.Status,
 				RuntimePlatform:    fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-				KernelMonitorHooks: c.kernelHooksCount(),
-				Hooks:              c.buildHookDescriptors(c.initialized, err.Error()),
+				KernelMonitorHooks: hookCount,
+				Hooks:              c.buildHookDescriptors(initialized, err.Error()),
 			}, err
 		}
 	}
 
+	c.mu.Lock()
+	attachFn := c.onAttach
+	detachFn := c.onDetach
+	c.mu.Unlock()
+
+	if attachFn != nil {
+		if attachErr := attachFn(ctx); attachErr != nil {
+			if detachFn != nil {
+				_ = detachFn()
+			}
+			c.mu.Lock()
+			c.initialized = false
+			c.initializedAt = time.Time{}
+			c.initializedByLicenseID = ""
+			c.lastLockReason = "KERNEL_HOOK_ATTACH_FAILED"
+			c.appendEventLocked(HookActivationRecord{
+				Timestamp: now.UTC(),
+				Action:    "INITIALIZE_ATTEMPT",
+				Outcome:   "FAILED",
+				LicenseID: status.LicenseID,
+				Reason:    fmt.Sprintf("Sub-kernel attach failed: %v", attachErr),
+			})
+			events := make([]HookActivationRecord, len(c.events))
+			copy(events, c.events)
+			hookCount := c.kernelHooksCountLocked()
+			c.mu.Unlock()
+			return DataPlaneHookState{
+				DeploymentLocked:   true,
+				HooksInitialized:   false,
+				LockReason:         "KERNEL_HOOK_ATTACH_FAILED",
+				LicenseStatus:      status.Status,
+				RuntimePlatform:    fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+				KernelMonitorHooks: hookCount,
+				Hooks:              c.buildHookDescriptors(false, "KERNEL_HOOK_ATTACH_FAILED"),
+				RecentEvents:       events,
+			}, attachErr
+		}
+	}
+
+	// Re-check license state in case a concurrent revocation occurred while attaching kernel hooks.
+	if verifier != nil {
+		latestStatus := verifier.StatusAt(now, meter)
+		if !latestStatus.Verified {
+			if detachFn != nil {
+				_ = detachFn()
+			}
+			c.mu.Lock()
+			c.initialized = false
+			c.initializedAt = time.Time{}
+			c.initializedByLicenseID = ""
+			c.lastLockReason = latestStatus.Status
+			c.appendEventLocked(HookActivationRecord{
+				Timestamp: now.UTC(),
+				Action:    "INITIALIZE_ATTEMPT",
+				Outcome:   "BLOCKED",
+				LicenseID: latestStatus.LicenseID,
+				Reason:    fmt.Sprintf("Aborted hook activation: license transitioned to %s.", latestStatus.Status),
+			})
+			events := make([]HookActivationRecord, len(c.events))
+			copy(events, c.events)
+			hookCount := c.kernelHooksCountLocked()
+			c.mu.Unlock()
+			return DataPlaneHookState{
+				DeploymentLocked:   true,
+				HooksInitialized:   false,
+				LockReason:         latestStatus.Status,
+				LicenseStatus:      latestStatus.Status,
+				RuntimePlatform:    fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+				KernelMonitorHooks: hookCount,
+				Hooks:              c.buildHookDescriptors(false, latestStatus.Status),
+				RecentEvents:       events,
+			}, ErrDeploymentLocked
+		}
+		status = latestStatus
+	}
+
+	c.mu.Lock()
 	c.initialized = true
 	c.initializedAt = now.UTC()
 	c.initializedByLicenseID = status.LicenseID
@@ -271,14 +436,19 @@ func (c *DataPlaneHookController) InitializeHooks(
 
 	events := make([]HookActivationRecord, len(c.events))
 	copy(events, c.events)
+	hookCount := c.kernelHooksCountLocked()
+	initID := c.initializedByLicenseID
+	initAt := c.initializedAt
+	c.mu.Unlock()
+
 	return DataPlaneHookState{
 		DeploymentLocked:       false,
 		HooksInitialized:       true,
 		LicenseStatus:          status.Status,
-		InitializedByLicenseID: c.initializedByLicenseID,
-		InitializedAt:          c.initializedAt,
+		InitializedByLicenseID: initID,
+		InitializedAt:          initAt,
 		RuntimePlatform:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		KernelMonitorHooks:     c.kernelHooksCount(),
+		KernelMonitorHooks:     hookCount,
 		Hooks:                  c.buildHookDescriptors(true, ""),
 		RecentEvents:           events,
 	}, nil
@@ -289,8 +459,10 @@ func (c *DataPlaneHookController) ForceLock(reason, licenseID, detail string, no
 	if c == nil {
 		return
 	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.initialized = false
 	c.initializedAt = time.Time{}
 	c.initializedByLicenseID = ""
@@ -302,4 +474,10 @@ func (c *DataPlaneHookController) ForceLock(reason, licenseID, detail string, no
 		LicenseID: licenseID,
 		Reason:    detail,
 	})
+	detachFn := c.onDetach
+	c.mu.Unlock()
+
+	if detachFn != nil {
+		_ = detachFn()
+	}
 }

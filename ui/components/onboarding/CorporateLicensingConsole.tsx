@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -97,13 +97,16 @@ export default function CorporateLicensingConsole({
   const [inputMode, setInputMode] = useState<InputMode>("key_string");
 
   // Registration & license key inputs (never holds or accepts a private signing key)
-  const [organization, setOrganization] = useState(defaultOrganization);
-  const [tenantId, setTenantId] = useState(defaultTenantId);
+  const [organizationOverride, setOrganizationOverride] = useState<string | null>(null);
+  const [tenantIdOverride, setTenantIdOverride] = useState<string | null>(null);
+  const organization = organizationOverride ?? defaultOrganization;
+  const tenantId = tenantIdOverride ?? defaultTenantId;
   const [licenseId, setLicenseId] = useState("");
   const [signedKeyString, setSignedKeyString] = useState("");
   const [planTier, setPlanTier] = useState("FaultPlane Enterprise Metered");
   const [quotaLoops, setQuotaLoops] = useState("5000000");
   const [expiresAt, setExpiresAt] = useState("2027-12-31T23:59:59Z");
+  const [issuedAt, setIssuedAt] = useState("");
   const [hardwareFingerprint, setHardwareFingerprint] = useState("*");
   const [signatureHex, setSignatureHex] = useState("");
   const [autoInitHooks, setAutoInitHooks] = useState(true);
@@ -114,29 +117,42 @@ export default function CorporateLicensingConsole({
   const [feedbackSuccess, setFeedbackSuccess] = useState<string>("");
   const [revoking, setRevoking] = useState(false);
 
-  const syncSnapshot = useCallback(
-    (next: OnboardingLicenseBridgeResponse) => {
-      setBridge(next);
-      if (next.connected) {
-        onVerificationChange?.(next.snapshot);
-        if (next.snapshot.license.verified && next.snapshot.data_plane.hooks_initialized) {
-          setPipelinePhase("verified");
-        }
-      } else {
-        onVerificationChange?.(null);
+  const onVerificationChangeRef = useRef(onVerificationChange);
+  useEffect(() => {
+    onVerificationChangeRef.current = onVerificationChange;
+  }, [onVerificationChange]);
+  const requestGenerationRef = useRef(0);
+  const statusAbortRef = useRef<AbortController | null>(null);
+
+  const syncSnapshot = useCallback((next: OnboardingLicenseBridgeResponse) => {
+    setBridge(next);
+    if (next.connected) {
+      onVerificationChangeRef.current?.(next.snapshot);
+      if (next.snapshot.license.verified && next.snapshot.data_plane.hooks_initialized) {
+        setPipelinePhase("verified");
       }
-    },
-    [onVerificationChange],
-  );
+    } else {
+      onVerificationChangeRef.current?.(null);
+    }
+  }, []);
 
   const fetchStatus = useCallback(
-    async (signal?: AbortSignal) => {
+    async (externalSignal?: AbortSignal) => {
+      statusAbortRef.current?.abort();
+      const controller = new AbortController();
+      statusAbortRef.current = controller;
+      const gen = ++requestGenerationRef.current;
+
+      const onExternalAbort = () => controller.abort();
+      externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
       try {
         const res = await fetch("/api/onboarding/license", {
           cache: "no-store",
           credentials: "same-origin",
-          signal,
+          signal: controller.signal,
         });
+        if (gen !== requestGenerationRef.current) return;
         if (!res.ok) {
           const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
           syncSnapshot({
@@ -147,16 +163,21 @@ export default function CorporateLicensingConsole({
           return;
         }
         const data = (await res.json()) as OnboardingLicenseBridgeResponse;
+        if (gen !== requestGenerationRef.current) return;
         syncSnapshot(data);
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;
+        if (gen !== requestGenerationRef.current) return;
         syncSnapshot({
           connected: false,
           snapshot: null,
           error: "Could not reach FaultPlane Go daemon licensing controller.",
         });
       } finally {
-        setLoadingStatus(false);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (gen === requestGenerationRef.current) {
+          setLoadingStatus(false);
+        }
       }
     },
     [syncSnapshot],
@@ -176,6 +197,7 @@ export default function CorporateLicensingConsole({
     return () => {
       active = false;
       controller.abort();
+      statusAbortRef.current?.abort();
     };
   }, [fetchStatus]);
 
@@ -185,6 +207,9 @@ export default function CorporateLicensingConsole({
   }
 
   async function runVerificationFlow() {
+    statusAbortRef.current?.abort();
+    const mutationGen = ++requestGenerationRef.current;
+
     setFeedbackError("");
     setFeedbackCode("");
     setFeedbackSuccess("");
@@ -228,10 +253,10 @@ export default function CorporateLicensingConsole({
       }
     }
 
-    // Step 2: Asynchronous server-side Ed25519 signature & claims verification
+    // Step 2: Asynchronous server-side Ed25519 signature & claims verification (dedicated per-request deadline)
     setPipelinePhase("verifying_ed25519");
-    const controller = new AbortController();
-    const clientTimeout = window.setTimeout(() => controller.abort(), 6500);
+    const verifyController = new AbortController();
+    const verifyTimer = window.setTimeout(() => verifyController.abort(), 5000);
 
     try {
       const verifyPayload =
@@ -250,7 +275,7 @@ export default function CorporateLicensingConsole({
                 organization: trimmedOrg,
                 plan_tier: planTier.trim() || "FaultPlane Enterprise Metered",
                 quota_loops: Number(quotaLoops) || 5_000_000,
-                issued_at: new Date().toISOString(),
+                issued_at: issuedAt.trim(),
                 expires_at: expiresAt.trim(),
                 hardware_fingerprint: hardwareFingerprint.trim() || "*",
               },
@@ -265,7 +290,7 @@ export default function CorporateLicensingConsole({
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
+        signal: verifyController.signal,
         body: JSON.stringify({ action: "verify", payload: verifyPayload }),
       });
 
@@ -274,11 +299,13 @@ export default function CorporateLicensingConsole({
         | null;
 
       if (verifyRes.status === 408 || verifyRes.status === 504) {
+        const msg =
+          verifyData?.error ?? "Verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked.";
+        syncSnapshot({ connected: false, snapshot: null, error: msg });
         setPipelinePhase("timeout");
         setFeedbackCode("TIMEOUT");
-        setFeedbackError(
-          verifyData?.error ?? "Verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked.",
-        );
+        setFeedbackError(msg);
+        void fetchStatus();
         return;
       }
 
@@ -292,6 +319,12 @@ export default function CorporateLicensingConsole({
               observed_at: verifyData.observed_at ?? new Date().toISOString(),
             },
           });
+        } else {
+          syncSnapshot({
+            connected: false,
+            snapshot: null,
+            error: verifyData?.error ?? `License verification failed (HTTP ${verifyRes.status}).`,
+          });
         }
         setPipelinePhase("error");
         setFeedbackCode(verifyData?.license?.status ?? `HTTP_${verifyRes.status}`);
@@ -302,6 +335,8 @@ export default function CorporateLicensingConsole({
         );
         return;
       }
+
+      if (mutationGen !== requestGenerationRef.current) return;
 
       // Update intermediate verified snapshot (hooks still locked until step 3 runs)
       let latestSnapshot: OnboardingLicenseSnapshot = {
@@ -319,64 +354,92 @@ export default function CorporateLicensingConsole({
         return;
       }
 
-      // Step 3: Initialize sub-kernel data-plane hooks only after verified cryptographic lock passes
+      // Step 3: Initialize sub-kernel data-plane hooks with its own dedicated deadline
       setPipelinePhase("initializing_hooks");
-      const initRes = await fetch("/api/onboarding/license", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify({ action: "initialize_hooks", payload: {} }),
-      });
+      const initController = new AbortController();
+      const initTimer = window.setTimeout(() => initController.abort(), 5000);
+      try {
+        const initRes = await fetch("/api/onboarding/license", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          signal: initController.signal,
+          body: JSON.stringify({ action: "initialize_hooks", payload: {} }),
+        });
 
-      const initData = (await initRes.json().catch(() => null)) as
-        | (Partial<OnboardingLicenseSnapshot> & { error?: string })
-        | null;
+        const initData = (await initRes.json().catch(() => null)) as
+          | (Partial<OnboardingLicenseSnapshot> & { error?: string })
+          | null;
 
-      if (initRes.status === 408 || initRes.status === 504) {
-        setPipelinePhase("timeout");
-        setFeedbackCode("TIMEOUT");
-        setFeedbackError(
-          initData?.error ?? "Sub-kernel hook initialization timed out. Retry initialization cleanly.",
+        if (initRes.status === 408 || initRes.status === 504) {
+          const msg =
+            initData?.error ?? "Sub-kernel hook initialization timed out. Retry initialization cleanly.";
+          syncSnapshot({ connected: false, snapshot: null, error: msg });
+          setPipelinePhase("timeout");
+          setFeedbackCode("TIMEOUT");
+          setFeedbackError(msg);
+          void fetchStatus();
+          return;
+        }
+
+        if (!initRes.ok || !initData?.data_plane?.hooks_initialized) {
+          if (initData?.license && initData?.data_plane) {
+            syncSnapshot({
+              connected: true,
+              snapshot: {
+                license: initData.license,
+                data_plane: initData.data_plane,
+                observed_at: initData.observed_at ?? new Date().toISOString(),
+              },
+            });
+          } else {
+            syncSnapshot({
+              connected: false,
+              snapshot: null,
+              error: initData?.error ?? "Sub-kernel data-plane hooks remained locked after verification.",
+            });
+          }
+          setPipelinePhase("error");
+          setFeedbackCode(initData?.data_plane?.lock_reason ?? "DEPLOYMENT_LOCKED");
+          setFeedbackError(
+            initData?.error ?? "Sub-kernel data-plane hooks remained locked after verification.",
+          );
+          return;
+        }
+
+        latestSnapshot = {
+          license: initData.license ?? latestSnapshot.license,
+          data_plane: initData.data_plane,
+          observed_at: initData.observed_at ?? new Date().toISOString(),
+        };
+        syncSnapshot({ connected: true, snapshot: latestSnapshot });
+        setPipelinePhase("verified");
+        setFeedbackSuccess(
+          `Verified ${latestSnapshot.license.organization ?? trimmedOrg} (${latestSnapshot.license.license_id}) and initialized ${latestSnapshot.data_plane.hooks.length} sub-kernel data-plane hooks.`,
         );
-        return;
+      } finally {
+        window.clearTimeout(initTimer);
       }
-
-      if (!initRes.ok || !initData?.data_plane?.hooks_initialized) {
-        setPipelinePhase("error");
-        setFeedbackCode(initData?.data_plane?.lock_reason ?? "DEPLOYMENT_LOCKED");
-        setFeedbackError(
-          initData?.error ?? "Sub-kernel data-plane hooks remained locked after verification.",
-        );
-        return;
-      }
-
-      latestSnapshot = {
-        license: initData.license ?? latestSnapshot.license,
-        data_plane: initData.data_plane,
-        observed_at: initData.observed_at ?? new Date().toISOString(),
-      };
-      syncSnapshot({ connected: true, snapshot: latestSnapshot });
-      setPipelinePhase("verified");
-      setFeedbackSuccess(
-        `Verified ${latestSnapshot.license.organization ?? trimmedOrg} (${latestSnapshot.license.license_id}) and initialized ${latestSnapshot.data_plane.hooks.length} sub-kernel data-plane hooks.`,
-      );
     } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Cryptographic verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked."
+          : err instanceof Error
+            ? err.message
+            : "Failed to complete asynchronous license verification.";
+      syncSnapshot({ connected: false, snapshot: null, error: msg });
       if (err instanceof Error && err.name === "AbortError") {
         setPipelinePhase("timeout");
         setFeedbackCode("TIMEOUT");
-        setFeedbackError(
-          "Cryptographic verification timed out waiting for the Go daemon. Sub-kernel hooks remain locked.",
-        );
+        setFeedbackError(msg);
       } else {
         setPipelinePhase("error");
         setFeedbackCode("NETWORK_ERROR");
-        setFeedbackError(
-          err instanceof Error ? err.message : "Failed to complete asynchronous license verification.",
-        );
+        setFeedbackError(msg);
       }
+      void fetchStatus();
     } finally {
-      window.clearTimeout(clientTimeout);
+      window.clearTimeout(verifyTimer);
     }
   }
 
@@ -386,21 +449,37 @@ export default function CorporateLicensingConsole({
   }
 
   async function handleInitializeHooksOnly() {
+    statusAbortRef.current?.abort();
+    ++requestGenerationRef.current;
+
     setFeedbackError("");
     setFeedbackCode("");
     setFeedbackSuccess("");
     setPipelinePhase("initializing_hooks");
 
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
     try {
       const res = await fetch("/api/onboarding/license", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({ action: "initialize_hooks", payload: {} }),
       });
       const data = (await res.json().catch(() => null)) as
         | (Partial<OnboardingLicenseSnapshot> & { error?: string })
         | null;
+
+      if (res.status === 408 || res.status === 504) {
+        const msg = data?.error ?? "Sub-kernel hook initialization timed out. Retry initialization cleanly.";
+        syncSnapshot({ connected: false, snapshot: null, error: msg });
+        setPipelinePhase("timeout");
+        setFeedbackCode("TIMEOUT");
+        setFeedbackError(msg);
+        void fetchStatus();
+        return;
+      }
 
       if (!res.ok || !data?.data_plane?.hooks_initialized) {
         if (data?.license && data?.data_plane) {
@@ -411,6 +490,12 @@ export default function CorporateLicensingConsole({
               data_plane: data.data_plane,
               observed_at: data.observed_at ?? new Date().toISOString(),
             },
+          });
+        } else {
+          syncSnapshot({
+            connected: false,
+            snapshot: null,
+            error: data?.error ?? "Sub-kernel hooks remained locked.",
           });
         }
         setPipelinePhase("error");
@@ -430,13 +515,28 @@ export default function CorporateLicensingConsole({
       setPipelinePhase("verified");
       setFeedbackSuccess("Sub-kernel data-plane hooks initialized under verified corporate license.");
     } catch (err) {
-      setPipelinePhase("error");
-      setFeedbackCode("NETWORK_ERROR");
-      setFeedbackError(err instanceof Error ? err.message : "Could not initialize sub-kernel hooks.");
+      const timedOut = err instanceof Error && err.name === "AbortError";
+      const msg = timedOut
+        ? "Sub-kernel hook initialization timed out waiting for the Go daemon. Hooks remain locked."
+        : err instanceof Error
+          ? err.message
+          : "Could not initialize sub-kernel hooks.";
+      syncSnapshot({ connected: false, snapshot: null, error: msg });
+      setPipelinePhase(timedOut ? "timeout" : "error");
+      setFeedbackCode(timedOut ? "TIMEOUT" : "NETWORK_ERROR");
+      setFeedbackError(msg);
+      if (timedOut) {
+        void fetchStatus();
+      }
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
   async function handleRevokeActiveLicense() {
+    statusAbortRef.current?.abort();
+    ++requestGenerationRef.current;
+
     setRevoking(true);
     setFeedbackError("");
     setFeedbackSuccess("");
@@ -670,7 +770,7 @@ export default function CorporateLicensingConsole({
       )}
 
       {/* Verification Success Banner */}
-      {feedbackSuccess && step3Done && (
+      {feedbackSuccess && license?.verified && (
         <div
           role="status"
           className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200"
@@ -678,7 +778,11 @@ export default function CorporateLicensingConsole({
           <div className="flex items-start gap-2">
             <ShieldCheck size={16} className="mt-0.5 shrink-0 text-emerald-700 dark:text-emerald-300" aria-hidden="true" />
             <div>
-              <strong className="block font-semibold">Corporate Ed25519 License Active</strong>
+              <strong className="block font-semibold">
+                {step3Done
+                  ? "Corporate Ed25519 License Active"
+                  : "Ed25519 License Verified — Hooks Standby"}
+              </strong>
               <span>{feedbackSuccess}</span>
             </div>
           </div>
@@ -728,7 +832,7 @@ export default function CorporateLicensingConsole({
                 id="fp-console-org"
                 type="text"
                 value={organization}
-                onChange={(e) => setOrganization(e.target.value)}
+                onChange={(e) => setOrganizationOverride(e.target.value)}
                 placeholder="Acme Enterprise AI"
                 className="mt-1 w-full rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
               />
@@ -742,7 +846,7 @@ export default function CorporateLicensingConsole({
                 id="fp-console-tenant"
                 type="text"
                 value={tenantId}
-                onChange={(e) => setTenantId(e.target.value)}
+                onChange={(e) => setTenantIdOverride(e.target.value)}
                 placeholder="org-acme-prod"
                 className="mt-1 w-full rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
               />
@@ -832,17 +936,32 @@ export default function CorporateLicensingConsole({
                   />
                 </div>
               </div>
-              <div>
-                <label htmlFor="fp-console-fp" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  Bound Host Fingerprint (or <code>*</code>)
-                </label>
-                <input
-                  id="fp-console-fp"
-                  type="text"
-                  value={hardwareFingerprint}
-                  onChange={(e) => setHardwareFingerprint(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="fp-console-issued-at" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    Issued At (RFC3339, if signed)
+                  </label>
+                  <input
+                    id="fp-console-issued-at"
+                    type="text"
+                    value={issuedAt}
+                    onChange={(e) => setIssuedAt(e.target.value)}
+                    placeholder="2026-12-30T14:53:42Z (optional)"
+                    className="mt-1 w-full rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="fp-console-fp" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    Bound Host Fingerprint (or <code>*</code>)
+                  </label>
+                  <input
+                    id="fp-console-fp"
+                    type="text"
+                    value={hardwareFingerprint}
+                    onChange={(e) => setHardwareFingerprint(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-zinc-300 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
               </div>
               <div>
                 <label htmlFor="fp-console-sig" className="block text-xs font-semibold text-slate-700 dark:text-slate-200">

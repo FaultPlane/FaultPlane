@@ -106,6 +106,9 @@ export function validateSignedLicenseKeyFormat(rawKey: string): {
   }
 
   try {
+    if (!/^[A-Za-z0-9_-]+$/.test(parts[1])) {
+      return { validFormat: false, error: "Malformed license key: payload segment must use unpadded Base64URL characters." };
+    }
     const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
     const padLength = (4 - (base64.length % 4)) % 4;
     const padded = base64 + "=".repeat(padLength);
@@ -117,9 +120,33 @@ export function validateSignedLicenseKeyFormat(rawKey: string): {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { validFormat: false, error: "Malformed license key: payload must decode to JSON claims." };
     }
-    const sigBase64 = parts[2].replace(/-/g, "+").replace(/_/g, "/");
-    if (sigBase64.length < 84) {
-      return { validFormat: false, error: "Malformed license key: Ed25519 signature segment is truncated." };
+    if (!/^[A-Za-z0-9_-]{86}$/.test(parts[2])) {
+      return {
+        validFormat: false,
+        error: "Malformed license key: signature must be a canonical 64-byte unpadded Base64URL Ed25519 encoding.",
+      };
+    }
+    const sigBase64 = parts[2].replace(/-/g, "+").replace(/_/g, "/") + "==";
+    const sigRaw =
+      typeof atob === "function"
+        ? atob(sigBase64)
+        : Buffer.from(sigBase64, "base64").toString("binary");
+    if (sigRaw.length !== 64) {
+      return { validFormat: false, error: "Malformed license key: Ed25519 signature must decode to 64 bytes." };
+    }
+    const reEncodedSig = (
+      typeof btoa === "function"
+        ? btoa(sigRaw)
+        : Buffer.from(sigRaw, "binary").toString("base64")
+    )
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    if (reEncodedSig !== parts[2]) {
+      return {
+        validFormat: false,
+        error: "Malformed license key: non-canonical Base64URL Ed25519 signature bits.",
+      };
     }
     return {
       validFormat: true,

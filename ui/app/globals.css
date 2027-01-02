@@ -2647,8 +2647,11 @@ button:not(:disabled):active,.fp-sidebar .fp-nav-item:active,.fp-mobile-nav butt
 :root[data-theme="dark"] .fp-onboarding-step h2 {
   color:#F8FAFC;
 }
-:root[data-theme="dark"] .fp-role-pills button {
+:root[data-theme="dark"] .fp-role-pills button:not(.is-active) {
   background:#020617;border-color:#334155;color:#CBD5E1;
+}
+:root[data-theme="dark"] .fp-role-pills button.is-active {
+  background:#1B3357;border-color:#3B82F6;color:#93C5FD;
 }
 
 .fp-stack-pills { display:flex;flex-wrap:wrap;gap:7px;margin:16px 0 10px; }

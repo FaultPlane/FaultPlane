@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -195,7 +196,7 @@ func ParseSignedLicenseKey(raw string) (LicenseClaims, []byte, error) {
 		return LicenseClaims{}, nil, fmt.Errorf("%w: invalid claims JSON: %w", ErrLicenseMalformed, err)
 	}
 	var trailing interface{}
-	if err := dec.Decode(&trailing); err == nil {
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return LicenseClaims{}, nil, fmt.Errorf("%w: trailing payload data in key", ErrLicenseMalformed)
 	}
 
@@ -273,12 +274,18 @@ func (v *LicenseVerifier) StatusAt(now time.Time, meter *Meter) LicenseStatus {
 	if v == nil {
 		return LicenseStatus{}
 	}
+	v.revokedMu.Lock()
+	defer v.revokedMu.Unlock()
+	return v.statusAtLocked(now, meter)
+}
+
+func (v *LicenseVerifier) statusAtLocked(now time.Time, meter *Meter) LicenseStatus {
 	cur := v.status.Load()
 	if cur == nil {
 		return LicenseStatus{}
 	}
 	if cur.Verified {
-		if reason, revoked := v.IsRevoked(cur.LicenseID); revoked {
+		if reason, revoked := v.isRevokedLocked(cur.LicenseID); revoked {
 			revokedNext := &LicenseStatus{
 				Verified:            false,
 				Status:              "REVOKED",
@@ -298,13 +305,12 @@ func (v *LicenseVerifier) StatusAt(now time.Time, meter *Meter) LicenseStatus {
 				ExpiresAt:           cur.ExpiresAt,
 				Message:             reason,
 			}
-			if v.status.CompareAndSwap(cur, revokedNext) {
-				v.expiresAtUnixNano.Store(0)
-				if meter != nil {
-					meter.DowngradeToFreeCore()
-				}
+			v.status.Store(revokedNext)
+			v.expiresAtUnixNano.Store(0)
+			if meter != nil {
+				meter.DowngradeToFreeCore()
 			}
-			cur = v.status.Load()
+			cur = revokedNext
 		} else if expUnix := v.expiresAtUnixNano.Load(); expUnix > 0 && now.UTC().UnixNano() >= expUnix {
 			expired := &LicenseStatus{
 				Verified:            false,
@@ -323,13 +329,12 @@ func (v *LicenseVerifier) StatusAt(now time.Time, meter *Meter) LicenseStatus {
 				ExpiresAt:           cur.ExpiresAt,
 				Message:             "Enterprise license has expired; reverted to Free Core allowance.",
 			}
-			if v.status.CompareAndSwap(cur, expired) {
-				v.expiresAtUnixNano.Store(0)
-				if meter != nil {
-					meter.DowngradeToFreeCore()
-				}
+			v.status.Store(expired)
+			v.expiresAtUnixNano.Store(0)
+			if meter != nil {
+				meter.DowngradeToFreeCore()
 			}
-			cur = v.status.Load()
+			cur = expired
 		}
 	}
 	if cur == nil {
@@ -349,8 +354,7 @@ func atomicLoadPackets(engine *pkgcrypto.HardwareCryptoEngine) uint64 {
 	return atomicAddZero(&engine.TotalVerifiedPackets)
 }
 
-// IsRevoked reports whether the given licenseID appears in the verifier revocation registry.
-func (v *LicenseVerifier) IsRevoked(licenseID string) (string, bool) {
+func (v *LicenseVerifier) isRevokedLocked(licenseID string) (string, bool) {
 	if v == nil {
 		return "", false
 	}
@@ -358,9 +362,10 @@ func (v *LicenseVerifier) IsRevoked(licenseID string) (string, bool) {
 	if id == "" {
 		return "", false
 	}
-	v.revokedMu.RLock()
-	reason, ok := v.revokedIDs[id]
-	v.revokedMu.RUnlock()
+	reason, ok := v.revokedIDs["*"]
+	if !ok {
+		reason, ok = v.revokedIDs[id]
+	}
 	if !ok {
 		return "", false
 	}
@@ -370,12 +375,26 @@ func (v *LicenseVerifier) IsRevoked(licenseID string) (string, bool) {
 	return reason, true
 }
 
+// IsRevoked reports whether the given licenseID appears in the verifier revocation registry.
+func (v *LicenseVerifier) IsRevoked(licenseID string) (string, bool) {
+	if v == nil {
+		return "", false
+	}
+	v.revokedMu.RLock()
+	reason, revoked := v.isRevokedLocked(licenseID)
+	v.revokedMu.RUnlock()
+	return reason, revoked
+}
+
 // Revoke adds licenseID (or the currently active license if empty) to the revocation registry,
 // invalidates active enterprise entitlements, and reverts the meter to Free Core.
 func (v *LicenseVerifier) Revoke(licenseID, reason string, meter *Meter) LicenseStatus {
 	if v == nil {
 		return LicenseStatus{}
 	}
+	v.revokedMu.Lock()
+	defer v.revokedMu.Unlock()
+
 	cur := v.status.Load()
 	targetID := strings.TrimSpace(licenseID)
 	if targetID == "" && cur != nil {
@@ -387,9 +406,7 @@ func (v *LicenseVerifier) Revoke(licenseID, reason string, meter *Meter) License
 	}
 
 	if targetID != "" {
-		v.revokedMu.Lock()
 		v.revokedIDs[targetID] = cleanReason
-		v.revokedMu.Unlock()
 	}
 
 	if cur != nil && (targetID == "" || strings.TrimSpace(cur.LicenseID) == targetID || targetID == "*") {
@@ -419,7 +436,7 @@ func (v *LicenseVerifier) Revoke(licenseID, reason string, meter *Meter) License
 		}
 	}
 
-	return v.Status()
+	return v.statusAtLocked(time.Now().UTC(), meter)
 }
 
 // Verify checks an Ed25519 signature strictly against the server-pinned issuer public key,
@@ -542,34 +559,6 @@ func (v *LicenseVerifier) verifyDecoded(
 		return v.StatusAt(now, nil), ErrLicenseRegistrationMismatch
 	}
 
-	if reason, revoked := v.IsRevoked(claims.LicenseID); revoked {
-		v.expiresAtUnixNano.Store(0)
-		v.status.Store(&LicenseStatus{
-			Verified:            false,
-			Status:              "REVOKED",
-			IssuerKeyConfigured: v.issuerConfigured,
-			PinnedPublicKeyHash: v.pinnedKeyHash,
-			VerificationMode:    "software_ed25519_server_pinned_key",
-			EnclaveAttested:     false,
-			Revoked:             true,
-			RevocationReason:    reason,
-			LicenseID:           claims.LicenseID,
-			TenantID:            claims.TenantID,
-			Organization:        claims.Organization,
-			PlanTier:            "FaultPlane Free Core",
-			QuotaLoops:          DefaultEnterpriseQuotaLoops,
-			CryptoEngine:        SoftwareEd25519EngineLabel,
-			HardwareFingerprint: v.hardwareFingerprint,
-			ExpiresAt:           claims.ExpiresAt,
-			VerifiedPackets:     atomicLoadPackets(v.engine),
-			Message:             reason,
-		})
-		if meter != nil {
-			meter.DowngradeToFreeCore()
-		}
-		return v.StatusAt(now, nil), ErrLicenseRevoked
-	}
-
 	var expUnixNano int64
 	if claims.ExpiresAt != "" {
 		exp, parseErr := time.Parse(time.RFC3339, claims.ExpiresAt)
@@ -597,6 +586,38 @@ func (v *LicenseVerifier) verifyDecoded(
 	quota := claims.QuotaLoops
 	if quota == 0 {
 		quota = DefaultEnterpriseQuotaLoops
+	}
+
+	v.revokedMu.Lock()
+	defer v.revokedMu.Unlock()
+
+	if reason, revoked := v.isRevokedLocked(claims.LicenseID); revoked {
+		v.expiresAtUnixNano.Store(0)
+		revokedNext := &LicenseStatus{
+			Verified:            false,
+			Status:              "REVOKED",
+			IssuerKeyConfigured: v.issuerConfigured,
+			PinnedPublicKeyHash: v.pinnedKeyHash,
+			VerificationMode:    "software_ed25519_server_pinned_key",
+			EnclaveAttested:     false,
+			Revoked:             true,
+			RevocationReason:    reason,
+			LicenseID:           claims.LicenseID,
+			TenantID:            claims.TenantID,
+			Organization:        claims.Organization,
+			PlanTier:            "FaultPlane Free Core",
+			QuotaLoops:          DefaultEnterpriseQuotaLoops,
+			CryptoEngine:        SoftwareEd25519EngineLabel,
+			HardwareFingerprint: v.hardwareFingerprint,
+			ExpiresAt:           claims.ExpiresAt,
+			VerifiedPackets:     atomicLoadPackets(v.engine),
+			Message:             reason,
+		}
+		v.status.Store(revokedNext)
+		if meter != nil {
+			meter.DowngradeToFreeCore()
+		}
+		return v.statusAtLocked(now, nil), ErrLicenseRevoked
 	}
 
 	next := &LicenseStatus{
@@ -631,6 +652,8 @@ func (v *LicenseVerifier) verifyDecoded(
 }
 
 func (v *LicenseVerifier) recordFailure(code, msg string, claims LicenseClaims, meter *Meter) {
+	v.revokedMu.Lock()
+	defer v.revokedMu.Unlock()
 	v.expiresAtUnixNano.Store(0)
 	v.status.Store(&LicenseStatus{
 		Verified:            false,

@@ -27,13 +27,22 @@ type chatCompletionsProxy struct {
 	backupURL  string
 	meter      *billing.Meter
 	verifier   auth.TokenVerifier
+	hookCtrl   *billing.DataPlaneHookController
 }
 
 func newChatCompletionsProxy() http.Handler {
-	return newChatCompletionsProxyWithMeterAndVerifier(nil, nil)
+	return newChatCompletionsProxyWithDependencies(nil, nil, nil)
 }
 
 func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier auth.TokenVerifier) http.Handler {
+	return newChatCompletionsProxyWithDependencies(meter, verifier, nil)
+}
+
+func newChatCompletionsProxyWithDependencies(
+	meter *billing.Meter,
+	verifier auth.TokenVerifier,
+	hookCtrl *billing.DataPlaneHookController,
+) http.Handler {
 	primaryURL := getProxyEnv(
 		"OLLAMA_BASE_URL",
 		getProxyEnv("UPSTREAM_BASE_URL", defaultOllamaBaseURL),
@@ -51,7 +60,15 @@ func newChatCompletionsProxyWithMeterAndVerifier(meter *billing.Meter, verifier 
 		backupURL:  strings.TrimRight(backupURL, "/"),
 		meter:      meter,
 		verifier:   verifier,
+		hookCtrl:   hookCtrl,
 	}
+}
+
+func (p *chatCompletionsProxy) enterpriseFailoverLocked() bool {
+	if p == nil || p.hookCtrl == nil || p.meter == nil || p.meter.License() == nil {
+		return false
+	}
+	return p.meter.License().Status().IssuerKeyConfigured && !p.hookCtrl.HooksActive()
 }
 
 func getProxyEnv(key, fallback string) string {
@@ -95,6 +112,14 @@ func (p *chatCompletionsProxy) ServeHTTP(
 			)
 			return
 		}
+		if p.enterpriseFailoverLocked() {
+			http.Error(
+				w,
+				"enterprise deployment lock active: verify corporate Ed25519 license and initialize sub-kernel hooks before failover routing",
+				http.StatusForbidden,
+			)
+			return
+		}
 
 		failedOver = true
 		primaryResponse, err = p.forward(
@@ -119,6 +144,14 @@ func (p *chatCompletionsProxy) ServeHTTP(
 
 		if err := primaryResponse.Body.Close(); err != nil {
 			log.Printf("failed to close primary response body: %v", err)
+		}
+		if p.enterpriseFailoverLocked() {
+			http.Error(
+				w,
+				"enterprise deployment lock active: verify corporate Ed25519 license and initialize sub-kernel hooks before failover routing",
+				http.StatusForbidden,
+			)
+			return
 		}
 
 		failedOver = true

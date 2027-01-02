@@ -2,7 +2,10 @@ version: "3.8"
 
 services:
   faultplane-daemon:
-    image: faultplane/kmaskd:v1.4.2-hardened
+    build:
+      context: ../..
+      dockerfile: deployments/daemon/Dockerfile
+    image: ${FAULTPLANE_DAEMON_IMAGE:-faultplane/kmaskd:v1.5.0-licensed}
     container_name: faultplane_kmaskd_core
     privileged: true
     network_mode: "host"

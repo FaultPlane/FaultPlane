@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CorporateLicensingConsole from "./CorporateLicensingConsole";
 import OnboardingFlow from "@/components/OnboardingFlow";
+import { validateSignedLicenseKeyFormat } from "@/lib/onboardingLicenseTypes";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -283,7 +284,13 @@ describe("CorporateLicensingConsole & Onboarding integration", () => {
         }
         return Response.json(
           makeLockedSnapshot({
-            license: { verified: true, status: "ACTIVE_VERIFIED", license_id: "LIC-ENT-2026-01" },
+            license: {
+              verified: true,
+              status: "ACTIVE_VERIFIED",
+              license_id: "LIC-ENT-2026-01",
+              organization: "Acme Enterprise AI",
+              tenant_id: "org-acme-prod",
+            },
             data_plane: {
               deployment_locked: false,
               hooks_initialized: true,
@@ -373,14 +380,262 @@ describe("CorporateLicensingConsole & Onboarding integration", () => {
     });
 
     expect(launchBtn?.disabled).toBe(false);
+    // While hooks are initialized on the daemon, Free Core (Hooks Locked) must remain disabled
+    const freeCoreBtnBeforeRevoke = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Continue in Free Core"),
+    ) as HTMLButtonElement | undefined;
+    expect(freeCoreBtnBeforeRevoke?.disabled).toBe(true);
+
     await act(async () => {
       launchBtn?.click();
     });
     expect(onComplete).toHaveBeenCalledWith("Acme Enterprise AI Workspace");
     expect(window.localStorage.getItem("faultplane:enterprise-hooks-unlocked:org-acme-prod")).toBe("true");
+  });
 
-    // Verify Free Core continuation preserves hook lock state when unverified
+  it("completes unverified Free Core continuation cleanly with enterprise hooks locked across light mode", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (!init?.method || init.method === "GET") {
+          return Response.json({ connected: true, snapshot: makeLockedSnapshot() });
+        }
+        return Response.json(makeLockedSnapshot());
+      }),
+    );
+
     document.documentElement.dataset.theme = "light";
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root.render(<OnboardingFlow userId="org-free-user" onComplete={onComplete} />);
+    });
+
+    await act(async () => {
+      clickButton("Platform / Infra");
+    });
+    await act(async () => {
+      clickButton("Continue");
+    });
+    await act(async () => {
+      setInputValue('input[placeholder*="acme.ai"]', "Free Stack");
+    });
+    await act(async () => {
+      clickButton("Continue to License Lock");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const launchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Launch Enterprise Workspace"),
+    ) as HTMLButtonElement | undefined;
+    const freeCoreBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Continue in Free Core"),
+    ) as HTMLButtonElement | undefined;
+    expect(launchBtn?.disabled).toBe(true);
+    expect(freeCoreBtn?.disabled).toBe(false);
+
+    await act(async () => {
+      freeCoreBtn?.click();
+    });
+
+    expect(onComplete).toHaveBeenCalledWith("Free Stack Workspace");
+    expect(window.localStorage.getItem("faultplane:enterprise-hooks-unlocked:org-free-user")).toBe("false");
     expect(document.documentElement.dataset.theme).toBe("light");
+  });
+
+  it("preserves issued_at in structured mode, guards stale status races, shows standby message without auto-init, and invalidates unlocks on timeout", async () => {
+    let resolveInitialGet: ((res: Response) => void) | undefined;
+    const initialGetPromise = new Promise<Response>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (!init?.method || init.method === "GET") {
+        return initialGetPromise;
+      }
+      const parsed = JSON.parse(String(init.body)) as {
+        action: string;
+        payload?: { claims?: { issued_at?: string } };
+      };
+      if (parsed.action === "verify") {
+        expect(parsed.payload?.claims?.issued_at).toBe("2026-12-01T10:00:00Z");
+        return Response.json(
+          makeLockedSnapshot({
+            license: {
+              verified: true,
+              status: "ACTIVE_VERIFIED",
+              license_id: "LIC-STRUCT-01",
+              organization: "Acme Enterprise AI",
+              tenant_id: "org-acme-prod",
+            },
+          }),
+        );
+      }
+      if (parsed.action === "initialize_hooks") {
+        return Response.json({ error: "timed out during hook init" }, { status: 504 });
+      }
+      return Response.json(makeLockedSnapshot());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onVerificationChange = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <CorporateLicensingConsole
+          defaultOrganization="Acme Enterprise AI"
+          defaultTenantId="org-acme-prod"
+          onVerificationChange={onVerificationChange}
+        />,
+      );
+    });
+
+    // Switch to structured mode and uncheck auto-init before initial GET resolves
+    await act(async () => {
+      clickButton("Claims + Signature Hex");
+    });
+    const autoCheckbox = container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (!autoCheckbox) throw new Error("Auto-init checkbox not found");
+    await act(async () => {
+      autoCheckbox.click();
+    });
+    await act(async () => {
+      setInputValue("#fp-console-lic-id", "LIC-STRUCT-01");
+      setInputValue("#fp-console-issued-at", "2026-12-01T10:00:00Z");
+      setInputValue("#fp-console-sig", "a".repeat(128));
+    });
+
+    await act(async () => {
+      clickButton("Verify License & Unlock Hooks");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Verified standby notice renders even though step3Done is false
+    expect(container.textContent).toContain("Ed25519 License Verified — Hooks Standby");
+
+    // Late initial GET settling now must NOT wipe verified snapshot
+    await act(async () => {
+      resolveInitialGet?.(Response.json({ connected: true, snapshot: makeLockedSnapshot() }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("VERIFIED · HOOKS STANDBY");
+
+    // Reject non-canonical trailing Base64URL signature bits (last char "Z" sets unused bits)
+    expect(validateSignedLicenseKeyFormat(`FPLIC1.e30.${"Z".repeat(86)}`).validFormat).toBe(false);
+
+    // Explicit hook initialization timing out (504) clears verified permission
+    await act(async () => {
+      clickButton("Initialize Sub-Kernel Hooks");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Timed Out");
+    expect(onVerificationChange).toHaveBeenCalledWith(null);
+    const lastNotified = onVerificationChange.mock.calls.at(-1)?.[0] as
+      | { license?: { verified?: boolean }; data_plane?: { hooks_initialized?: boolean } }
+      | null
+      | undefined;
+    expect(Boolean(lastNotified?.license?.verified && lastNotified?.data_plane?.hooks_initialized)).toBe(false);
+    expect(container.textContent).not.toContain("VERIFIED · HOOKS ACTIVE");
+
+    const calls = fetchMock.mock.calls;
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(onVerificationChange).toHaveBeenCalledWith(expect.objectContaining({ license: expect.objectContaining({ verified: true }) }));
+  });
+
+  it("invalidates enterprise launch unlock if operator returns to Step 2 and changes workspace organization", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (!init?.method || init.method === "GET") {
+          return Response.json({ connected: true, snapshot: makeLockedSnapshot() });
+        }
+        return Response.json(
+          makeLockedSnapshot({
+            license: {
+              verified: true,
+              status: "ACTIVE_VERIFIED",
+              license_id: "LIC-ENT-2026-01",
+              organization: "Acme Enterprise AI",
+              tenant_id: "org-acme-prod",
+            },
+            data_plane: {
+              deployment_locked: false,
+              hooks_initialized: true,
+              lock_reason: "",
+              license_status: "ACTIVE_VERIFIED",
+              hooks: [
+                {
+                  id: "l4_cas_wire_tap",
+                  name: "Layer 4 CAS Wire Metering & Shunt Guard",
+                  subsystem: "go_l4_dataplane",
+                  initialized: true,
+                  locked: false,
+                  status: "INITIALIZED_ACTIVE",
+                  note: "Active",
+                },
+              ],
+            },
+          }),
+        );
+      }),
+    );
+
+    await act(async () => {
+      root.render(<OnboardingFlow userId="org-acme-prod" />);
+    });
+    await act(async () => {
+      clickButton("Platform / Infra");
+    });
+    await act(async () => {
+      clickButton("Continue");
+    });
+    await act(async () => {
+      setInputValue('input[placeholder*="acme.ai"]', "Acme Enterprise AI");
+    });
+    await act(async () => {
+      clickButton("Continue to License Lock");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      setInputValue("#fp-console-key-string", makeValidFplicToken());
+    });
+    await act(async () => {
+      clickButton("Verify License & Unlock Hooks");
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const getLaunchBtn = () =>
+      Array.from(container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("Launch Enterprise Workspace"),
+      ) as HTMLButtonElement | undefined;
+    expect(getLaunchBtn()?.disabled).toBe(false);
+
+    // Go back to Step 2 and change company name -> returning to Step 3 keeps Enterprise Launch locked
+    await act(async () => {
+      clickButton("Back");
+    });
+    await act(async () => {
+      setInputValue('input[placeholder*="acme.ai"]', "Different Org LLC");
+    });
+    await act(async () => {
+      clickButton("Continue to License Lock");
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getLaunchBtn()?.disabled).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   authorizeBillingBridge,
+  type BillingBridgeContext,
   BILLING_FETCH_TIMEOUT_MS,
   buildDaemonHeaders,
   readBodyTextWithLimit,
@@ -11,6 +12,7 @@ export const dynamic = "force-dynamic";
 
 const MAX_ONBOARDING_BODY_BYTES = 64 * 1024;
 const VERIFY_TIMEOUT_MS = 4000;
+const OPERATOR_ROLES = new Set(["admin", "operator", "owner", "super_admin"]);
 
 type OnboardingActionKind = "verify" | "initialize_hooks" | "revoke";
 
@@ -22,6 +24,91 @@ const ACTION_PATHS: Record<OnboardingActionKind, string> = {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function timingSafeEqualString(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+function extractCallerBillingAdminToken(request: Request): string {
+  const direct = request.headers.get("x-faultplane-billing-admin-token")?.trim();
+  if (direct) return direct;
+  const authHeader = request.headers.get("authorization") ?? "";
+  const parts = authHeader.trim().split(/\s+/);
+  if (parts.length === 2 && parts[0].toLowerCase() === "bearer") {
+    return parts[1];
+  }
+  return "";
+}
+
+function isAuthorizedRevokeOperator(
+  request: Request,
+  auth: Extract<BillingBridgeContext, { authorized: true }>,
+): boolean {
+  const configuredToken = process.env.FAULTPLANE_BILLING_ADMIN_TOKEN?.trim() ?? "";
+  const callerToken = extractCallerBillingAdminToken(request);
+  if (configuredToken && callerToken && timingSafeEqualString(callerToken, configuredToken)) {
+    return true;
+  }
+
+  // Only allow unauthenticated loopback dev mode when no Supabase user session is active.
+  if (auth.isLocal && !auth.user) {
+    return true;
+  }
+
+  if (!auth.user) {
+    return false;
+  }
+
+  // Check server-controlled Supabase app_metadata roles (never user_metadata).
+  const appMeta = isPlainRecord(auth.user.app_metadata) ? auth.user.app_metadata : null;
+  if (appMeta) {
+    if (typeof appMeta.role === "string" && OPERATOR_ROLES.has(appMeta.role.trim().toLowerCase())) {
+      return true;
+    }
+    if (
+      Array.isArray(appMeta.roles) &&
+      appMeta.roles.some(
+        (role) => typeof role === "string" && OPERATOR_ROLES.has(role.trim().toLowerCase()),
+      )
+    ) {
+      return true;
+    }
+  }
+
+  const adminUserIds = (
+    process.env.FAULTPLANE_ONBOARDING_ADMIN_USER_IDS ??
+    process.env.FAULTPLANE_ADMIN_USER_IDS ??
+    ""
+  )
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (adminUserIds.includes(auth.user.id)) {
+    return true;
+  }
+
+  const adminEmails = (
+    process.env.FAULTPLANE_ONBOARDING_ADMIN_EMAILS ??
+    process.env.FAULTPLANE_ADMIN_EMAILS ??
+    ""
+  )
+    .split(",")
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  if (auth.user.email && adminEmails.includes(auth.user.email.trim().toLowerCase())) {
+    return true;
+  }
+
+  return false;
 }
 
 export async function GET(request: Request) {
@@ -114,11 +201,38 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Unsupported onboarding license action." }, { status: 400 });
   }
 
-  if (action === "verify" && !isPlainRecord(payload)) {
-    return NextResponse.json({ error: "License verification payload must be a JSON object." }, { status: 400 });
+  if (!isPlainRecord(payload)) {
+    return NextResponse.json(
+      { error: "Onboarding license action payload must be a JSON object." },
+      { status: 400 },
+    );
   }
 
-  const forwardPayload = isPlainRecord(payload) ? payload : {};
+  if (action === "revoke") {
+    if (!isAuthorizedRevokeOperator(request, auth)) {
+      return NextResponse.json(
+        { error: "Administrator or operator authorization is required to revoke a corporate license." },
+        { status: 403, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (
+      payload.license_id !== undefined &&
+      (typeof payload.license_id !== "string" || payload.license_id.trim().length === 0)
+    ) {
+      return NextResponse.json(
+        { error: "Revocation license_id must be a non-empty string when provided." },
+        { status: 400 },
+      );
+    }
+    if (payload.reason !== undefined && typeof payload.reason !== "string") {
+      return NextResponse.json(
+        { error: "Revocation reason must be a string when provided." },
+        { status: 400 },
+      );
+    }
+  }
+
+  const forwardPayload = payload;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS);

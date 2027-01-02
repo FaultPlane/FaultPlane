@@ -5,9 +5,12 @@ package billing
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -125,5 +128,113 @@ func TestSignedLicenseKeyEncodeParseAndVerificationLifecycle(t *testing.T) {
 	lockedAgain := hookCtrl.Snapshot(verifier, meter, now)
 	if !lockedAgain.DeploymentLocked || lockedAgain.HooksInitialized {
 		t.Fatalf("expected dynamic revocation to immediately lock hooks: %+v", lockedAgain)
+	}
+}
+
+func TestLicenseParsingWildcardRevokeLifecycleAndConcurrency(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	claims := LicenseClaims{
+		LicenseID:           "LIC-ENT-KEY-99",
+		TenantID:            "org-acme-prod",
+		Organization:        "Acme AI Corp",
+		PlanTier:            "FaultPlane Enterprise Metered",
+		QuotaLoops:          5_000_000,
+		IssuedAt:            now.Add(-time.Minute).Format(time.RFC3339),
+		ExpiresAt:           now.Add(24 * time.Hour).Format(time.RFC3339),
+		HardwareFingerprint: "*",
+	}
+
+	// 1. ParseSignedLicenseKey must reject valid JSON followed by malformed trailing bytes
+	validKey, err := EncodeSignedLicenseKey(claims, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(validKey, ".")
+	payloadBytes, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	trailingGarbageKey := SignedLicenseKeyPrefix +
+		base64.RawURLEncoding.EncodeToString(append(payloadBytes, []byte(" trailing")...)) +
+		"." + parts[2]
+	if _, _, err := ParseSignedLicenseKey(trailingGarbageKey); !errors.Is(err, ErrLicenseMalformed) {
+		t.Fatalf("expected ErrLicenseMalformed for trailing garbage payload, got %v", err)
+	}
+
+	// 2. Real lifecycle attach/detach callbacks execute on verified init and lock transitions
+	meter := NewMeterWithConfig(MeterConfig{
+		LicensePublicKeyHex: hex.EncodeToString(pub),
+	})
+	verifier := meter.License()
+	hookCtrl := NewDataPlaneHookController(nil)
+
+	var attachCalls atomic.Int32
+	var detachCalls atomic.Int32
+	var runtimeAttached atomic.Bool
+	hookCtrl.SetLifecycleCallbacks(
+		func(_ context.Context) error {
+			attachCalls.Add(1)
+			runtimeAttached.Store(true)
+			return nil
+		},
+		func() error {
+			detachCalls.Add(1)
+			runtimeAttached.Store(false)
+			return nil
+		},
+	)
+
+	if _, err := verifier.VerifySignedKeyString(validKey, "Acme AI Corp", "org-acme-prod", "", now, meter); err != nil {
+		t.Fatalf("VerifySignedKeyString: %v", err)
+	}
+	if _, err := hookCtrl.InitializeHooks(context.Background(), verifier, meter, now); err != nil {
+		t.Fatalf("InitializeHooks: %v", err)
+	}
+	if attachCalls.Load() != 1 || !runtimeAttached.Load() {
+		t.Fatalf("expected onAttach to activate runtime once, attachCalls=%d attached=%v", attachCalls.Load(), runtimeAttached.Load())
+	}
+
+	// ForceLock detaches runtime hooks cleanly
+	hookCtrl.ForceLock("REVOKED", "LIC-ENT-KEY-99", "Admin lock", now)
+	if detachCalls.Load() == 0 || runtimeAttached.Load() {
+		t.Fatalf("expected onDetach on ForceLock, detachCalls=%d attached=%v", detachCalls.Load(), runtimeAttached.Load())
+	}
+
+	// 3. Wildcard revocation blocks subsequent re-verification of all licenses
+	verifier.Revoke("*", "Global security rotation", meter)
+	if _, err := verifier.VerifySignedKeyString(validKey, "Acme AI Corp", "org-acme-prod", "", now, meter); !errors.Is(err, ErrLicenseRevoked) {
+		t.Fatalf("expected wildcard Revoke('*') to block re-verification, got %v", err)
+	}
+
+	// 4. Concurrent Revoke vs VerifyWithRegistration stays serialized cleanly
+	raceMeter := NewMeterWithConfig(MeterConfig{
+		LicensePublicKeyHex: hex.EncodeToString(pub),
+	})
+	raceVerifier := raceMeter.License()
+	raceClaims := claims
+	raceClaims.LicenseID = "LIC-RACE-01"
+	msg := CanonicalLicenseMessage(raceClaims)
+	sigHex := hex.EncodeToString(ed25519.Sign(priv, msg))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = raceVerifier.VerifyWithRegistration(raceClaims, sigHex, "Acme AI Corp", "org-acme-prod", "", now, raceMeter)
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		raceVerifier.Revoke("LIC-RACE-01", "Race revoke", raceMeter)
+	}()
+	wg.Wait()
+
+	finalStatus := raceVerifier.StatusAt(now, raceMeter)
+	if finalStatus.Verified || !finalStatus.Revoked || finalStatus.Status != "REVOKED" {
+		t.Fatalf("expected serialized end state to be REVOKED, got %+v", finalStatus)
 	}
 }
